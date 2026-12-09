@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/Azure/azure-verified-modules-tools/main/src/Avm.Authoring/Resources/Schemas/v1/avm-module-metadata.schema.json",
-  "moduleDisplayName": "avm-ptn-enterprise-workload-infrastructure",
+  "moduleDisplayName": "Enterprise Workload Infrastructure",
   "moduleDescription": "Enterprise Workload Infrastructure is an Azure Verified Pattern Module that composes infrastructure for complex, multi-tier enterprise workloads.",
   "canonicalType": "enterprise-workload-infrastructure",
   "owners": [
