@@ -1,42 +1,3 @@
-variable "address_space" {
-  type        = list(string)
-  description = "The address prefixes of the virtual network, in CIDR notation."
-  nullable    = false
-
-  validation {
-    condition     = length(var.address_space) > 0 && alltrue([for prefix in var.address_space : can(cidrhost(prefix, 0))])
-    error_message = "Provide at least one address prefix in CIDR notation."
-  }
-}
-
-variable "location" {
-  type        = string
-  description = "The Azure region where the virtual network will be created."
-  nullable    = false
-}
-
-variable "name" {
-  type        = string
-  description = "The name of the virtual network."
-  nullable    = false
-
-  validation {
-    condition     = can(regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}[a-zA-Z0-9_]$", var.name))
-    error_message = "The name must be 2 to 64 characters, start with a letter or number, end with a letter, number, or underscore, and contain only letters, numbers, underscores, periods, or hyphens."
-  }
-}
-
-variable "parent_id" {
-  type        = string
-  description = "The resource ID of the resource group where the virtual network will be created."
-  nullable    = false
-
-  validation {
-    condition     = can(regex("^/subscriptions/[^/]+/resourceGroups/[^/]+$", var.parent_id))
-    error_message = "The parent_id must be a resource group resource ID."
-  }
-}
-
 variable "enable_telemetry" {
   type        = bool
   default     = true
@@ -48,68 +9,133 @@ DESCRIPTION
   nullable    = false
 }
 
-variable "ignore_body_changes" {
-  type = object({
-    network_virtual_networks = optional(list(string), [])
-  })
-  default     = {}
+variable "enabled_resources" {
+  type = map(bool)
+  default = {
+    application_gateways                = true
+    application_security_groups         = true
+    capacity_reservation_groups         = true
+    ddos_protection_plans               = true
+    deployment_scripts                  = true
+    key_vaults                          = true
+    load_balancers                      = true
+    maintenance_configurations          = true
+    managed_identities                  = true
+    nat_gateways                        = true
+    network_security_groups             = true
+    network_security_perimeters         = true
+    network_security_perimeter_profiles = true
+    private_dns_zones                   = true
+    private_endpoints                   = true
+    private_link_dns_zones              = true
+    public_ip_addresses                 = true
+    resource_groups                     = true
+    route_tables                        = true
+    storage_accounts                    = true
+    storage_containers                  = true
+    storage_file_shares                 = true
+    storage_queues                      = true
+    storage_tables                      = true
+    subnets                             = true
+    virtual_machine_scale_sets          = true
+    virtual_machines                    = true
+    virtual_networks                    = true
+    virtual_network_peerings            = true
+    web_application_firewall_policies   = true
+  }
   description = <<DESCRIPTION
-Body paths, in dot notation, whose changes made outside Terraform are ignored for each AzAPI resource. Changes to this value take effect after the next apply.
-
-- `network_virtual_networks` - (Optional) Paths to ignore on the virtual network, for example `properties.dhcpOptions`.
+Draft creation switches, keyed by resource family. The default map enables every supported family.
+Supplying a map replaces the default: omitted families in that map are disabled, and {} disables all creation.
+Enabling a family does not create resources without corresponding catalog entries.
+Each entry also has creation_enabled (default true); both switches must permit creation.
+Azure resource catalogs use is_existing_resource=true with creation_enabled=false for unmanaged references, independent of the family gate. VMSS is managed-only; peerings and service children have no unmanaged-reference mode.
+The private_endpoints catalog contains reusable configuration presets; its family gate controls nested endpoints on services. Storage child-family gates combine with the owning storage_accounts gate.
+Existing references require an explicit name and a valid parent key; is_existing_resource=true with creation_enabled=true is invalid.
+Disabling a managed resource in the future implementation can destroy it; this is not a pause-management feature.
 DESCRIPTION
   nullable    = false
+
+  validation {
+    condition = alltrue([
+      for key, enabled in var.enabled_resources : enabled != null && contains([
+        "application_gateways", "application_security_groups", "capacity_reservation_groups", "ddos_protection_plans", "deployment_scripts",
+        "key_vaults", "load_balancers", "maintenance_configurations", "managed_identities",
+        "nat_gateways", "network_security_groups", "network_security_perimeters", "network_security_perimeter_profiles",
+        "private_dns_zones", "private_endpoints", "private_link_dns_zones", "public_ip_addresses", "resource_groups",
+        "route_tables", "storage_accounts", "storage_containers", "storage_file_shares", "storage_queues", "storage_tables", "subnets", "virtual_machine_scale_sets",
+        "virtual_machines", "virtual_networks", "virtual_network_peerings", "web_application_firewall_policies"
+      ], key)
+    ])
+    error_message = "enabled_resources must contain only documented resource-family keys with non-null boolean values."
+  }
 }
 
-variable "resource_types" {
-  type = object({
-    network_virtual_networks = optional(string, "Microsoft.Network/virtualNetworks@2024-07-01")
-  })
-  default     = {}
-  description = <<DESCRIPTION
-The AzAPI resource type and API version used for each resource.
-
-- `network_virtual_networks` - (Optional) The virtual network type. Defaults to `Microsoft.Network/virtualNetworks@2024-07-01`.
-DESCRIPTION
-  nullable    = false
-}
-
-variable "retry" {
-  type = object({
-    error_message_regex  = optional(list(string))
-    interval_seconds     = optional(number)
-    max_interval_seconds = optional(number)
-  })
+variable "location" {
+  type        = string
   default     = null
-  description = <<DESCRIPTION
-Retry configuration applied to every AzAPI resource in the module. Defaults to `null` (no custom retry).
+  description = "The Azure region for the module's telemetry deployment. May be omitted when telemetry is disabled."
 
-- `error_message_regex` - (Optional) Regular expressions matching error messages that trigger a retry.
-- `interval_seconds` - (Optional) Initial interval between retries, in seconds.
-- `max_interval_seconds` - (Optional) Maximum interval between retries, in seconds.
+  validation {
+    condition     = !var.enable_telemetry || var.location != null
+    error_message = "The location must not be null when telemetry is enabled."
+  }
+}
+
+variable "naming_context" {
+  type        = map(string)
+  default     = {}
+  description = <<DESCRIPTION
+Draft literal token values for naming_conventions, for example workload, environment, region, and suffix.
+The reserved resource_key token is the resource's map key and cannot be overridden here.
+Templates are literal substitutions, not Terraform expressions. No names are rendered in this draft.
 DESCRIPTION
+  nullable    = false
+
+  validation {
+    condition     = !contains(keys(var.naming_context), "resource_key") && alltrue([for token, value in var.naming_context : can(regex("^[a-z][a-z0-9_]*$", token)) && value != null])
+    error_message = "Naming tokens must be snake_case, have non-null values, and must not redefine resource_key."
+  }
+}
+
+variable "naming_conventions" {
+  type = object({
+    application_gateways              = optional(string, "agw-{resource_key}")
+    application_security_groups       = optional(string, "asg-{resource_key}")
+    capacity_reservation_groups       = optional(string, "crg-{resource_key}")
+    ddos_protection_plans             = optional(string, "ddos-{resource_key}")
+    key_vaults                        = optional(string, "kv-{resource_key}")
+    load_balancers                    = optional(string, "lb-{resource_key}")
+    maintenance_configurations        = optional(string, "mc-{resource_key}")
+    managed_identities                = optional(string, "id-{resource_key}")
+    nat_gateways                      = optional(string, "nat-{resource_key}")
+    network_security_groups           = optional(string, "nsg-{resource_key}")
+    network_security_perimeters       = optional(string, "nsp-{resource_key}")
+    private_dns_zones                 = optional(string, "{resource_key}")
+    private_endpoints                 = optional(string, "pe-{resource_key}")
+    private_link_dns_zones            = optional(string, "{resource_key}")
+    public_ip_addresses               = optional(string, "pip-{resource_key}")
+    resource_groups                   = optional(string, "rg-{resource_key}")
+    route_tables                      = optional(string, "rt-{resource_key}")
+    storage_accounts                  = optional(string, "st{resource_key}")
+    subnets                           = optional(string, "snet-{resource_key}")
+    virtual_machine_scale_sets        = optional(string, "vmss-{resource_key}")
+    virtual_machines                  = optional(string, "vm-{resource_key}")
+    virtual_networks                  = optional(string, "vnet-{resource_key}")
+    web_application_firewall_policies = optional(string, "waf-{resource_key}")
+  })
+  default     = {}
+  description = <<DESCRIPTION
+Draft family-specific naming templates. Each attribute selects that family's template; omitted attributes use the defaults shown in the type.
+Precedence is an explicit resource name, then the supplied family template, then the family default.
+Tokens use {token}; resource_key comes from the resource map, and other tokens come from naming_context.
+Existing resources are never renamed. Defaults are starting points, not guarantees of Azure validity or global uniqueness.
+Rendering, missing-token checks, collision detection, and family-specific Azure name validation are not implemented yet.
+DESCRIPTION
+  nullable    = false
 }
 
 variable "tags" {
   type        = map(string)
   default     = null
-  description = "A map of tags to assign to the virtual network."
-}
-
-variable "timeouts" {
-  type = object({
-    create = optional(string)
-    read   = optional(string)
-    update = optional(string)
-    delete = optional(string)
-  })
-  default     = null
-  description = <<DESCRIPTION
-Operation timeouts applied to every AzAPI resource in the module, as duration strings such as `30m`. Defaults to `null` (provider defaults).
-
-- `create` - (Optional) Timeout for create operations.
-- `read` - (Optional) Timeout for read operations.
-- `update` - (Optional) Timeout for update operations.
-- `delete` - (Optional) Timeout for delete operations.
-DESCRIPTION
+  description = "Draft module-wide fallback tags for tag-capable workload resources. Not yet applied."
 }

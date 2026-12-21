@@ -4,6 +4,556 @@
 
 Enterprise Workload Infrastructure is an Azure Verified Pattern Module that composes infrastructure for complex, multi-tier enterprise workloads.
 
+## Interface draft status
+
+The workload inputs in `variables.<resource_type>.tf`, with shared naming and
+creation controls in `variables.tf`, are an **initial, unwired
+interface draft**. Supplying them does not create workload resources, resolve references,
+render names, assign backend members, or manage DNS. They are subject to change.
+`virtual_networks` is the VNet input; there is no standalone VNet deployment or
+deployable workload example yet. AVM telemetry is separate: supply `location`
+for its deployment or set `enable_telemetry = false` to opt out.
+
+### Resource relationship diagrams
+
+These diagrams visualize the **intended composition of the draft inputs**, not
+resources currently provisioned by this module or a runnable Terraform dependency
+graph. Relationships are optional unless the selected scenario requires them.
+Nodes represent families of instances, not one shared resource.
+
+**Legend:** solid arrows connect a scope/owner to its resources; dashed arrows
+show configuration, key references, or associations, pointing from the consumer
+to its dependency. Rounded nodes are reusable configuration; double-bordered
+nodes are existing external dependencies. Logical grouping boxes are not Azure
+deployment boundaries. Arrows do not represent packet flow.
+
+#### Scope and networking
+
+Subscription aliases select existing subscriptions; they do not create them.
+Other resource-group-scoped families in the later diagrams also select
+`resource_group_key`; those repeated scope edges are omitted for readability.
+
+```mermaid
+flowchart TB
+  subscriptions("subscriptions<br/>Existing subscription GUID aliases")
+  groups["resource_groups"]
+  vnets["virtual_networks"]
+  subnets["subnets"]
+  nsgs["network_security_groups"]
+  rules("network_security_rules")
+  tables["route_tables"]
+  routes("routes")
+  nat["nat_gateways"]
+  pips["public_ip_addresses"]
+  ddos["ddos_protection_plans"]
+  peerings["virtual_network_peerings"]
+  ipam[["Existing Network Manager IPAM pools"]]
+
+  subscriptions -->|"subscription_key selects scope"| groups
+  groups -->|"resource_group_key selects scope"| vnets
+  groups --> nsgs
+  groups --> tables
+  groups --> nat
+  groups --> pips
+  groups --> ddos
+  vnets -->|"virtual_network_key selects parent"| subnets
+  subnets -.->|"network_security_group_key"| nsgs
+  subnets -.->|"route_table_key"| tables
+  subnets -.->|"nat_gateway_key"| nat
+  nsgs -.->|"security_rules"| rules
+  tables -.->|"routes"| routes
+  nat -.->|"public_ip_address_keys"| pips
+  vnets -.->|"ddos_protection_plan_key"| ddos
+  pips -.->|"ddos_protection_plan_key"| ddos
+  vnets -.->|"ipam_pool_prefix_allocations"| ipam
+  peerings -.->|"local / remote VNet keys"| vnets
+  peerings -.->|"optional local / remote subnet keys"| subnets
+```
+
+New subnets require a managed VNet. Peerings are the explicit exception that
+may be created under unmanaged VNets; subnet peering still uses VNet peering
+resources, not subnet creation.
+
+#### Compute and ingress
+
+The VM/VMSS owner owns NICs and their IP configurations. Backend-pool membership
+is configured on those IP configurations, not by a second NIC writer on a load
+balancer or gateway. Address-based backend pools are an alternative to the NIC
+relationships shown here.
+
+```mermaid
+flowchart TB
+  subgraph compute["Compute targets"]
+    vms["virtual_machines"]
+    vmss["virtual_machine_scale_sets<br/>Managed only"]
+  end
+  specs("virtual_machine_specifications")
+  nics["Per-target NICs / IP configurations"]
+  os_disks["Per-target OS disks"]
+  subnets["subnets"]
+  asgs["application_security_groups"]
+  identities["managed_identities"]
+  lb["load_balancers"]
+  lb_pools["LB backend_pools"]
+  appgw["application_gateways"]
+  gateway_pools["Gateway backend_pools"]
+  sites["Gateway hosted_sites / listeners"]
+  pips["public_ip_addresses"]
+  probes("health_probes")
+  waf["web_application_firewall_policies"]
+
+  vms -.->|"optional Flexible VMSS enrollment"| vmss
+  compute -.->|"specification_key"| specs
+  compute --> nics
+  compute --> os_disks
+  compute -.->|"managed_identity_keys"| identities
+  nics -.->|"subnet_key"| subnets
+  nics -.->|"application_security_group_keys"| asgs
+  lb --> lb_pools
+  appgw --> gateway_pools
+  appgw --> sites
+  nics -.->|"load_balancer_key + backend_pool_key"| lb_pools
+  nics -.->|"application_gateway_key + backend_pool_key"| gateway_pools
+  lb -.->|"frontend subnet_key"| subnets
+  lb -.->|"frontend public_ip_address_key"| pips
+  appgw -.->|"subnet_key"| subnets
+  appgw -.->|"public_ip_address_key"| pips
+  appgw -.->|"managed_identity_key"| identities
+  lb -.->|"rules.health_probe_key"| probes
+  sites -.->|"health_probe_key"| probes
+  sites -.->|"backend_pool_key"| gateway_pools
+  appgw -.->|"gateway / site waf_policy_key"| waf
+```
+
+Gateway sites select private, public, or both listener exposures. Public IP
+entries are exclusive across NAT gateways, LB frontends, and gateways; sharing
+the catalog node above does not permit sharing one IP between those consumers.
+
+#### Storage, private endpoints, and DNS
+
+Storage child definitions fan out through `storage_account_keys`. Root
+`private_endpoints` entries are presets; the actual endpoint instances belong to
+each managed service's nested endpoint map.
+
+```mermaid
+flowchart TB
+  storage["storage_accounts"]
+  children["Containers / tables / queues / file shares"]
+  definitions("storage_containers / storage_tables<br/>storage_queues / storage_file_shares")
+  vaults["key_vaults"]
+  endpoints["Service-owned private endpoint instances"]
+  presets("private_endpoints<br/>Service/subresource-to-zone presets")
+  subnets["subnets"]
+  asgs["application_security_groups"]
+  zone_groups["Endpoint DNS zone groups<br/>Only when managed here"]
+  link_zones["private_link_dns_zones"]
+  ordinary_zones["private_dns_zones"]
+  links["Each zone's virtual_network_links"]
+  vnets["virtual_networks"]
+
+  definitions -.->|"storage_account_keys"| storage
+  storage --> children
+  definitions -.->|"configure child instances"| children
+  storage --> endpoints
+  vaults --> endpoints
+  endpoints -.->|"preset_key"| presets
+  endpoints -.->|"subnet_key"| subnets
+  endpoints -.->|"application_security_group_keys"| asgs
+  presets -.->|"private_link_dns_zone_key"| link_zones
+  endpoints --> zone_groups
+  zone_groups -.->|"zone selected by preset"| link_zones
+  link_zones --> links
+  ordinary_zones --> links
+  links -.->|"virtual_network_key"| vnets
+```
+
+`private_dns_zone_group_manage = false` delegates zone-group management to
+another owner without surrendering the endpoint. Private Link zone links
+default to `NxDomainRedirect`; ordinary private-zone links use `Default`.
+
+#### Reusable compute, disk, and AD profiles
+
+Disk sets expand independently for each VM/VMSS instance. Logical-volume and
+guest-operation descriptors describe intended configuration, not guest
+execution or automatic initialization. Shared AD metadata does not provision
+an AD domain; Files authentication retains its account-specific storage SID.
+
+```mermaid
+flowchart TB
+  compute["VM / VMSS targets"]
+  disks("data_disk_sets")
+  instances["Per-instance data disks"]
+  volumes("logical_volumes")
+  extensions("virtual_machine_extensions<br/>Native Windows AD join")
+  scripts("deployment_scripts<br/>Container-side orchestration profiles")
+  ad("active_directory_configurations")
+  files("azure_files_authentication")
+  storage["storage_accounts"]
+  vaults["key_vaults<br/>Versioned secret references only"]
+  identities["managed_identities"]
+  maintenance["maintenance_configurations"]
+  windows("maintenance_windows")
+  capacity["capacity_reservation_groups"]
+  reservations["Nested reservations"]
+
+  compute -.->|"data_disk_set_keys"| disks
+  compute --> instances
+  instances -.->|"disk templates"| disks
+  compute -.->|"logical_volume_keys"| volumes
+  volumes -.->|"data_disk_set_key"| disks
+  compute -.->|"extension_keys"| extensions
+  compute -.->|"deployment_script_keys"| scripts
+  extensions -.->|"active_directory_key"| ad
+  scripts -.->|"optional active_directory_key"| ad
+  storage -.->|"azure_files_authentication_key"| files
+  files -.->|"active_directory_key when applicable"| ad
+  extensions -.->|"protected_settings_secret.key_vault_key"| vaults
+  scripts -.->|"credential_secret.key_vault_key for AD join"| vaults
+  scripts -.->|"managed_identity_key"| identities
+  compute -.->|"maintenance_configuration_keys"| maintenance
+  maintenance -.->|"window_key"| windows
+  compute -.->|"capacity_reservation_group_key"| capacity
+  capacity --> reservations
+```
+
+Deployment Scripts execute in containers, not inside guests. Guest commands
+require explicit, authorized orchestration; VMSS scripts do not automatically
+enroll future scale-out instances.
+
+#### Perimeter, RBAC, and lock ownership
+
+Services opt in to an NSP profile, but the **perimeter owns the association**.
+Role assignments and locks likewise belong to their managed resource scopes,
+not to the reusable descriptors or the identity receiving access.
+
+```mermaid
+flowchart TB
+  perimeter["network_security_perimeters"]
+  profiles["network_security_perimeter_profiles"]
+  rules("network_security_perimeter_access_rules")
+  associations["Perimeter-owned service associations"]
+  services["Managed storage_accounts / key_vaults"]
+  scopes["Managed RBAC scopes<br/>Storage / Key Vault / VM / identity"]
+  assignments["Scope-owned role_assignments"]
+  identities["managed_identities<br/>Assignment principals"]
+  groups[["Existing Entra security groups"]]
+  resources["Managed resources supporting locks"]
+  locks("resource_locks<br/>enabled + kind descriptors")
+  instances["Resource-scoped lock instances"]
+
+  perimeter --> profiles
+  perimeter --> associations
+  profiles -.->|"access_rule_keys"| rules
+  services -.->|"network_security_perimeter opt-in"| associations
+  associations -.->|"profile_key"| profiles
+  scopes --> assignments
+  assignments -.->|"entities.managed_identity_key"| identities
+  assignments -.->|"entities.security_group_object_id"| groups
+  resources -.->|"lock_key"| locks
+  resources --> instances
+```
+
+An existing resource group may scope newly managed resources, but existing
+resource references do not authorize changes to their owned children,
+extensions, locks, or role assignments. The peering exception is described
+above; these ownership boundaries apply across all diagrams.
+
+### Shared resource contract
+
+Resource catalogs are maps with stable, plan-known aliases. `subscriptions` maps
+aliases to subscription GUIDs; resource groups select `subscription_key`.
+Resource-group-scoped catalogs select `resource_group_key`; subnets select their
+actual `virtual_network_key` parent. Do not use generated Azure names as relational
+identity.
+
+The proposed common fields are:
+
+| Field | Intended meaning |
+| --- | --- |
+| `is_existing_resource` | Default `false`; `true` identifies an unmanaged reference and requires `creation_enabled = false`, an explicit name, and a valid parent key. |
+| `creation_enabled` | Per-entry creation switch, default `true`. |
+| `name` | Required explicitly for existing references; otherwise overrides the family naming template for creation. |
+| `resource_group_key` | Parent alias in `resource_groups` for resource-group-scoped resources. |
+| `location` | Override the root `location` where the resource supports a location. |
+| `tags` | Omitted/null inherits root tags; a supplied map replaces them, including `{}` for no tags. |
+| `lock_key` | Selects a reusable `resource_locks` descriptor; empty means no explicit lock. Enabled locks require a managed resource. |
+
+`enabled_resources` is the central creation map. Its supported keys are the
+resource-family variable names, excluding reusable configuration catalogs.
+`private_endpoints` is an exception: its gate controls nested service endpoints,
+not the preset definitions. The default map explicitly enables every supported family.
+A supplied map replaces that default: omitted families in the supplied map are
+disabled, and `{}` disables all creation. An enabled family still needs catalog
+entries; empty catalogs create nothing. Both switches must allow creation unless
+an existing reference is supplied. Existing and disabled entries may omit
+creation-only fields.
+Switching off a previously managed resource can plan its destruction; it is not
+a way to pause management. A disabled non-existing entry is unavailable
+and must not satisfy an active dependency in the future implementation.
+
+Resource catalogs use their parent key and `name` for identity in creation and
+reference modes. **VMSS is managed-only**: `is_existing_resource` must remain
+`false`, even when creation is disabled. The attribute remains in that schema
+only to reject legacy BYOR configurations explicitly, not silently coerce them
+into a new deployment. Other resource catalogs use:
+
+| `is_existing_resource` | `creation_enabled` | Intended behavior |
+| --- | --- | --- |
+| `false` | `true` | Create and manage when the resource's family gate permits it. |
+| `false` | `false` | Disabled and unavailable to dependants. |
+| `true` | `false` | Reference an existing unmanaged resource, regardless of the family gate. |
+| `true` | `true` | Invalid combination. |
+
+Existing references require an explicit non-empty `name` and a parent key
+present in the corresponding catalog, even when the family gate is disabled:
+resource groups use `subscription_key` from `subscriptions`, resource-group-scoped
+resources use `resource_group_key` from `resource_groups`, and subnets use
+`virtual_network_key` from `virtual_networks`. Subscription scope is inherited
+through this parent chain; it is not repeated on every resource.
+For created resources, `name` may fall back to the naming template. Existing
+references do not import resources or grant property, child-resource, NIC, or
+association ownership. Creation-only settings are not applied to existing references.
+New top-level resources may be created in an existing resource group: the group
+is a deployment scope, not ownership of those new resources. In contrast,
+managed subnet creation requires a managed available VNet. Unmanaged NSGs,
+route tables, capacity groups, DNS zones, and NSP parents cannot receive new
+rules, routes, reservations, links, profiles, or associations. Unmanaged VMs
+cannot receive NIC/storage specifications, disks, guest operations, identities,
+maintenance assignments, or VMSS enrollment.
+**Peerings are the only unmanaged-resource-parent child-write exception.**
+Existing load-balancer frontend declarations may describe read-only public-IP
+associations for reservation/conflict detection; they are not write requests.
+Changing an already-managed resource to existing or disabled can plan its destruction;
+relinquishing management requires a separate state-preserving transition.
+
+Subscription, naming, VM-specification, reusable-rule, route, probe, maintenance-window,
+authentication-profile, lock, AD, disk-set, logical-volume, extension,
+deployment-script, port, address-space, and private-endpoint-preset catalogs
+are configuration catalogs, not independently created resources; they do not
+use these ownership flags. Storage-child definitions fan out to their owning
+accounts and use `creation_enabled`, not independent account ownership.
+
+### Resource files and integration
+
+| Area | Catalogs |
+| --- | --- |
+| Scope and naming | `subscriptions`, `resource_groups`, `naming_context`, `naming_conventions`, `enabled_resources` |
+| Network | `virtual_networks`, `virtual_network_peerings`, `subnets`, `ddos_protection_plans`, `network_security_groups`, `network_security_rules`, `network_ports`, `network_address_spaces`, `application_security_groups`, `route_tables`, `routes`, `public_ip_addresses`, `nat_gateways` |
+| Compute | `virtual_machine_specifications`, `virtual_machines`, `virtual_machine_scale_sets`, `capacity_reservation_groups`, `maintenance_configurations`, `maintenance_windows`, `data_disk_sets`, `logical_volumes`, `virtual_machine_extensions`, `deployment_scripts` |
+| Ingress | `load_balancers`, `application_gateways`, `health_probes`, `web_application_firewall_policies` |
+| Services | `storage_accounts`, `storage_containers`, `storage_tables`, `storage_queues`, `storage_file_shares`, `azure_files_authentication`, `key_vaults`, `managed_identities`, `network_security_perimeters` |
+| Private connectivity | `private_endpoints` presets, `private_link_dns_zones`, ordinary `private_dns_zones` |
+| Shared security profiles | `resource_locks`, `active_directory_configurations`, `network_security_perimeter_profiles`, `network_security_perimeter_access_rules` |
+
+Naming precedence is explicit `name`, then a supplied family template, then the
+family default. Templates use literal `{token}` substitution with `naming_context`
+and the reserved `{resource_key}`. No arbitrary expression evaluation or silent
+truncation is intended. Names must eventually satisfy each Azure resource's rules;
+the draft defaults do not guarantee global uniqueness.
+
+Load balancer and Application Gateway pools have explicit membership modes. NIC
+pools stay defined even without inline addresses. VM/VMSS specifications attach
+pool references to the owning NIC's **IP configuration**; there must be no second
+writer patching the same NIC or duplicating that membership on the pool.
+Address-based pools remain a separate supported design.
+
+NSGs retain AzRI's reusable `allow.in` / `allow.out` / `deny.in` / `deny.out`
+rules. Describe server-to-server traffic with `from` and `to`; use
+`vm_set.name` to select the ASG representing a server group, whose members are
+assigned on their NIC IP configurations. Each NSG selects an unordered set of rule
+keys; each rule supplies an explicit priority, unique per NSG and direction:
+
+```hcl
+network_ports = { https = "443" }
+application_security_groups = {
+  web = {}
+  api = {}
+}
+network_security_rules = {
+  web_to_api = {
+    priority   = 100
+    protocol   = "Tcp"
+    port_names = ["https"]
+    allow = {
+      in = {
+        from = { vm_set = { name = "web" } }
+        to   = { vm_set = { name = "api" } }
+      }
+    }
+  }
+}
+network_security_groups = {
+  api = { security_rules = ["web_to_api"] }
+}
+```
+
+This example shows the input shape only; it does not deploy or attach rules.
+
+VNets and public IPs select created or unmanaged `ddos_protection_plans` through
+`ddos_protection_plan_key`; a direct `ddos_protection_plan_resource_id` remains an
+alternative, never an additional writer. Subnets may declare delegations.
+Public IP DDoS mode `Enabled` selects IP Protection when no plan is
+supplied, or the supplied plan otherwise. `StandardV2` public IPs require
+`StandardV2` NAT gateways; they are not supported on load balancers or
+Application Gateway. Regional and preview availability still requires verification.
+Route tables select sets of reusable `routes` keys; maintenance configurations
+select `maintenance_windows` through `window_key`.
+
+VNet address allocation selects either static `address_space` or
+`ipam_pool_prefix_allocations` referencing existing Network Manager IPAM pools.
+Allocation counts are positive integers in this contract and ARM strings in the
+future adapter. No pool or Network Manager is provisioned.
+`virtual_network_peerings` describes one pair per distinct VNet pair, reciprocal
+by default, with separate directional settings. Subnet peering selects local
+and remote subnet keys rather than creating a different Azure resource type.
+It requires subscription allowlisting, supported VM generations, and
+deployment-time routing/overlap/aggregate-limit checks. Unrendered names can
+still conceal alias collisions. [Subnet-peering prerequisites and limitations](https://learn.microsoft.com/en-us/azure/virtual-network/how-to-configure-subnet-peering).
+
+Load-balancer rules and Application Gateway sites select reusable `health_probes`
+through `health_probe_key`; Application Gateway does not accept TCP probes.
+Gateway `hosted_sites.ingress_mode` selects `private` (default), `public`, or
+`both`. Enabled sites require matching entries in the gateway's `listeners` map
+and the corresponding private/public frontend configuration. `both` requires a
+separate `public_priority` alongside the private rule's `priority`; routing-rule
+priorities must remain unique. Gateway-wide and per-site WAF policies are separate.
+**APIM is not deployed** and has no input interface.
+
+Public IP ownership is exclusive across NAT gateways, load-balancer frontends,
+and Application Gateways. Declared existing associations also reserve an IP;
+disabled non-existing consumers do not. Aliases with explicit IP/resource-group
+names and subscription scope are compared case-insensitively. Unrendered names
+cannot yet be checked for template-induced collisions, and undeclared existing
+Azure associations are not discovered. This acyclic cross-service validation
+reports conflicts against `application_gateways`, even for NAT/LB-only conflicts.
+
+Root `private_endpoints` entries are reusable service/subresource-to-zone
+presets, not endpoint resources. A service's nested `private_endpoints` instances
+select `preset_key`, `subnet_key`, optional ASG keys, and endpoint settings.
+Private Link zones live in `private_link_dns_zones`; ordinary private zones stay
+in `private_dns_zones`. Callers select zone names appropriate to their Azure cloud.
+Links on Private Link zones default to `resolution_policy = "NxDomainRedirect"`;
+callers may explicitly select `Default`. Ordinary private-zone links use
+`Default` only: Azure does not support NXDOMAIN public fallback on arbitrary
+private zones. The catalog classification alone does not prove a live
+Private Link association. [Azure DNS fallback restriction](https://learn.microsoft.com/en-us/azure/dns/private-dns-fallback).
+ASG membership does not itself enable subnet network policies.
+Endpoint creation is independent from DNS-zone-group ownership:
+`private_dns_zone_group_manage = false` leaves the group to Azure Policy or
+another owner without surrendering the endpoint. The preset still identifies the
+intended zone. Existing service references cannot request nested endpoint
+creation. Changing DNS ownership later requires state-preserving transition
+support, not a destructive toggle.
+
+`resource_locks` descriptors contain `enabled` and `kind` (`CanNotDelete` or
+`ReadOnly`). Resources select them through `lock_key`; the eventual resource
+owner translates to the canonical AVM `lock` interface. Nested service endpoints
+inherit the service descriptor unless an endpoint selects an override; selecting
+a disabled descriptor opts out of an explicit endpoint lock, not an inherited
+Azure ancestor lock. ReadOnly locks can prevent ordinary operations; teardown,
+replacement, and update sequencing still need state-backed verification.
+
+Storage child maps use `storage_account_keys` to fan definitions out to managed
+accounts; `name` defaults to the child definition's map key. Each account owns its
+containers, tables, queues, and file shares through its AVM interface. Existing
+account references cannot receive these children. Child-family gates are also
+enabled by default and combine with the owning account's gate and per-entry
+creation switches. Files billing/kind/tier and
+protocol combinations are validated, including provisioned-v2 SSD/HDD profiles.
+`azure_files_authentication` profiles configure SMB identity settings only;
+external AD account/domain join, SPNs, key synchronization, and ACLs are separate
+prerequisites. Files share/authentication inputs are consolidated in
+`variables.azure_file_shares.tf`, preserving `storage_file_shares` and
+`azure_files_authentication` variable names.
+
+`active_directory_configurations` shares domain-wide metadata with Files and
+compute. Files profiles select `active_directory_key`; `storage_sid` remains on
+an account-specific authentication profile, not the shared domain. An AD Files
+profile or storage SID cannot be attached to multiple accounts, including
+through different profile aliases. No domain credentials belong
+in these catalogs.
+
+Storage accounts, Key Vaults, VMs, and managed identities expose nested
+`role_assignments`: role aliases select `role_definition_id_or_name`, then
+`entities` select an existing security-group object GUID or a managed-identity
+key. The destination service's AVM module must own the resulting assignments
+and translate entities into canonical principal IDs/types. Assignments on a
+managed identity grant access **to that identity**, not permissions held by it
+on other resources. Existing resource references cannot request assignments.
+
+NSP profiles are root-level `network_security_perimeter_profiles` entries with
+an actual perimeter parent key and reusable `access_rule_keys`. Inbound rules
+select CIDRs or subscription keys; outbound rules select FQDNs. Storage accounts
+and Key Vaults opt in through `network_security_perimeter.profile_key` and
+`access_mode` (`Enforced` by default). Opt-in requires
+`public_network_access = "SecuredByPerimeter"`; otherwise public access defaults
+to `Disabled`. `Learning`/`Audit` are explicit, non-enforcing choices.
+The association belongs to the perimeter, so its parent must be managed here,
+even when the selected profile itself is an unmanaged reference. Eligibility,
+region, authentication, and identity prerequisites remain deployment checks.
+
+### Compute disks and guest operations
+
+OS disks default to `Premium_ZRS`; callers must explicitly override it where
+unsupported or where an LRS latency/cost trade-off is intentional. ZRS protects
+disk replicas; it does not itself fail over the VM. OS/data disk import/export
+defaults are `public_network_access = "Disabled"` and
+`network_access_policy = "DenyAll"`. These settings do not govern attached-VM
+disk I/O. Private import/export requires an existing Disk Access resource and
+verified disk-owner support; these are not inline VM/VMSS managedDisk fields.
+[Disk redundancy trade-offs](https://learn.microsoft.com/en-us/azure/virtual-machines/disks-redundancy).
+
+`data_disk_sets` are templates instantiated independently per VM or VMSS
+instance, not a shared writable disk. `logical_volumes` selects a disk set and
+Linux LVM or Windows Storage Spaces settings. A striped volume requires at
+least two disks and adds performance, not redundancy. Selected sets cannot reuse
+LUNs, mount points/drive letters, or volume-group/pool names on one target.
+Guest initialization defaults **off**; any future initialization must be
+explicitly enabled, idempotent, and limited to verified empty module-created
+disks. Existing disks/filesystems and unrelated LUNs must never be formatted.
+
+`virtual_machine_extensions` models the native Windows AD-domain-join extension
+with versioned Key Vault protected-settings references. Linux AD joining and
+other required guest operations use separate `deployment_scripts` descriptors,
+not Custom Script Extension. Scripts select a user-assigned identity, a pinned
+artifact/digest, target OS, runtime, cleanup/retention controls, and optional
+shared AD/credential references. Credentials are retrieved at runtime, never
+read into Terraform state. One target cannot select competing AD-join writers.
+
+Azure Deployment Scripts run in containers, **not inside the target VM**.
+Any guest work needs explicit orchestration, such as an authorized Run Command,
+and must not mutate unmanaged machines. Artifact verification, private-network
+access, RBAC, secret handling, idempotence, and failure propagation require a
+verified owner implementation. A VMSS deployment-time script addresses current
+instances only; automatic future-instance enrollment and convergence are
+**not** provided by this draft.
+[Deployment-script execution model](https://learn.microsoft.com/en-us/azure/azure-resource-manager/bicep/deployment-script-develop).
+
+Draft input changes include replacing the storage/Key Vault public-access
+boolean with the `public_network_access` enum, moving NSP profiles/rules out of
+perimeters, and replacing Files' embedded domain metadata with a shared domain
+key plus account-specific SID. These are unreleased input-contract changes,
+not state migrations.
+
+### Draft boundaries
+
+The input validations cover subscription GUIDs, ownership flag combinations,
+parent/name identities, DDoS ARM ID types, selected SKU/protocol combinations,
+reusable keys, RBAC entity selectors, listener exposure, and public-IP ownership
+conflicts. They do **not** establish deployment readiness or discover Azure/Entra
+objects. Complete field, transitive key-availability, subscription, naming,
+regional SKU, and association checks remain part of future resource composition.
+In particular, key presence alone does not prove availability, and a syntactically
+valid group GUID does not prove that the group exists in the correct tenant.
+
+These are pattern-level relationship schemas, not copies of the canonical AVM
+resource-module extension interfaces. Diagnostic settings,
+customer-managed keys, complete service options, and complete WAF rules are not
+drafted here yet. Lock/credential-reference contracts are drafted, but their
+adapters, secure delivery, guest execution, and ownership must still be
+implemented against verified downstream AVM support. No passwords,
+private keys, or certificate contents belong in these catalogs.
+
 <!-- markdownlint-disable MD033 -->
 ## Requirements
 
@@ -18,42 +568,298 @@ The following requirements are needed by this module:
 The following resources are used by this module:
 
 - [azapi_resource.telemetry](https://registry.terraform.io/providers/Azure/azapi/latest/docs/resources/resource) (resource)
-- [azapi_resource.this](https://registry.terraform.io/providers/Azure/azapi/latest/docs/resources/resource) (resource)
 - [terraform_data.telemetry](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) (resource)
 - [azapi_client_config.telemetry](https://registry.terraform.io/providers/Azure/azapi/latest/docs/data-sources/client_config) (data source)
 
 <!-- markdownlint-disable MD013 -->
 ## Required Inputs
 
-The following input variables are required:
-
-### <a name="input_address_space"></a> [address\_space](#input\_address\_space)
-
-Description: The address prefixes of the virtual network, in CIDR notation.
-
-Type: `list(string)`
-
-### <a name="input_location"></a> [location](#input\_location)
-
-Description: The Azure region where the virtual network will be created.
-
-Type: `string`
-
-### <a name="input_name"></a> [name](#input\_name)
-
-Description: The name of the virtual network.
-
-Type: `string`
-
-### <a name="input_parent_id"></a> [parent\_id](#input\_parent\_id)
-
-Description: The resource ID of the resource group where the virtual network will be created.
-
-Type: `string`
+No required inputs.
 
 ## Optional Inputs
 
 The following input variables are optional (have default values):
+
+### <a name="input_active_directory_configurations"></a> [active\_directory\_configurations](#input\_active\_directory\_configurations)
+
+Description: Draft shared, nonsecret AD DS domain descriptors used by Azure Files authentication and Windows/Linux domain-join extension profiles.  
+domain\_name is the AD DNS domain. computer\_ou\_path optionally selects the computer-account OU; extension profiles may override it.  
+domain\_guid, domain\_sid, forest\_name, and netbios\_domain\_name describe the domain and are required when the descriptor is consumed by Azure Files AD authentication; VM joining alone does not require these fields.  
+Storage-account SIDs belong to individual azure\_files\_authentication profiles, never this shared domain descriptor.  
+No domain passwords, private keys, or secret values are accepted. Domain controllers, DNS resolution, trust, permissions, and directory/account lifecycle are external prerequisites.
+
+Type:
+
+```hcl
+map(object({
+    domain_name         = string
+    computer_ou_path    = optional(string, "")
+    domain_guid         = optional(string, "")
+    domain_sid          = optional(string, "")
+    forest_name         = optional(string, "")
+    netbios_domain_name = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_application_gateways"></a> [application\_gateways](#input\_application\_gateways)
+
+Description: Draft Application Gateways with a hosted-site abstraction, not an APIM deployment.  
+Common resource fields apply. subnet\_key, public\_ip\_address\_key, and managed\_identity\_key select their resource catalogs.
+- sku defaults to WAF\_v2; zones selects availability zones; waf\_policy\_key selects a gateway-wide WAF policy.
+- certificates maps aliases to Key Vault HTTPS secret URIs (key\_vault\_secret\_id), not ARM IDs or certificate contents.
+- backend\_pools selects Nic or Address membership. Nic pools have no inline members; Address pools accept separate ip\_addresses and fqdns.
+- hosted\_sites is keyed by site alias. Enabled sites reference a backend\_pool\_key, certificate\_key, custom\_domain, and explicit stable priority.  
+  backend\_protocol/port, health\_probe\_key, cookie\_affinity, and request\_timeout describe generated backend settings and reusable probes.  
+  waf\_policy\_key optionally selects a per-site policy. The intended expansion includes HTTPS listeners, HTTP redirects, and routing rules.  
+Pool existence must not depend on member count. NIC membership is supplied through VM/VMSS NIC owners, never a competing gateway-side NIC patch.  
+listeners maps aliases to private/public ingress\_mode, port, and protocol; hosted sites default to private and select private\_listener\_key/public\_listener\_key as required by ingress\_mode (private, public, both).  
+Active sites require matching listener entries. Public listeners require a usable Standard public IP key; private listeners require a valid private\_ip\_address and a known subnet\_key.  
+For ingress\_mode=both, priority is the private routing-rule priority and public\_priority is required for the separate public rule. Enabled routing-rule priorities must be unique integers from 1 to 20000.  
+health\_probe\_key selects a reusable Http/Https probe; Tcp probes are not valid for Application Gateway.  
+Public IP ownership is exclusive across active NAT gateways, load-balancer frontends, and Application Gateways. Multiple sites/listeners on the same gateway may share that gateway's frontend.
+- creation\_enabled defaults true and combines with enabled\_resources.application\_gateways for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, NIC, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    backend_pools = optional(map(object({
+      fqdns           = optional(set(string), [])
+      ip_addresses    = optional(set(string), [])
+      membership_mode = optional(string, "Nic")
+    })), {})
+    certificates = optional(map(object({
+      key_vault_secret_id = string
+    })), {})
+    creation_enabled = optional(bool, true)
+    hosted_sites = optional(map(object({
+      backend_pool_key     = string
+      certificate_key      = string
+      custom_domain        = string
+      priority             = number
+      public_priority      = optional(number)
+      backend_port         = optional(number, 443)
+      backend_protocol     = optional(string, "Https")
+      cookie_affinity      = optional(bool, false)
+      enabled              = optional(bool, true)
+      health_probe_key     = optional(string, "")
+      ingress_mode         = optional(string, "private")
+      private_listener_key = optional(string, "private")
+      public_listener_key  = optional(string, "public")
+      request_timeout      = optional(number, 30)
+      waf_policy_key       = optional(string, "")
+    })), {})
+    is_existing_resource = optional(bool, false)
+    listeners = optional(map(object({
+      ingress_mode = string
+      port         = optional(number, 443)
+      protocol     = optional(string, "Https")
+    })), {})
+    location              = optional(string, "")
+    managed_identity_key  = optional(string, "")
+    lock_key              = optional(string, "")
+    name                  = optional(string, "")
+    private_ip_address    = optional(string, "")
+    public_ip_address_key = optional(string, "")
+    resource_group_key    = optional(string, "")
+    sku                   = optional(string, "WAF_v2")
+    subnet_key            = optional(string, "")
+    tags                  = optional(map(string))
+    waf_policy_key        = optional(string, "")
+    zones                 = optional(set(string), [])
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_application_security_groups"></a> [application\_security\_groups](#input\_application\_security\_groups)
+
+Description: Draft ASGs. NIC IP configurations select these keys; an existing ASG does not imply ownership of an existing NIC.
+- creation\_enabled defaults true and combines with enabled\_resources.application\_security\_groups for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, NIC, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    resource_group_key   = optional(string, "")
+    tags                 = optional(map(string))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_azure_files_authentication"></a> [azure\_files\_authentication](#input\_azure\_files\_authentication)
+
+Description: Draft Azure Files SMB identity profiles selected by storage\_accounts[*].azure\_files\_authentication\_key.  
+directory\_type selects AD, AADDS, or AADKERB (default); default\_share\_level\_permission is None, StorageFileDataSmbShareReader/Contributor/ElevatedContributor.  
+active\_directory\_key selects shared active\_directory\_configurations metadata. AD requires it, complete domain GUID/SID/forest/NetBIOS metadata, and this account's storage\_sid.  
+AD authentication profiles are account-specific because storage\_sid identifies one storage account; do not reuse an AD profile across accounts. Shared domain metadata remains reusable by all Files/VM extension profiles.  
+AADDS omits the domain key and storage SID. AADKERB may select domain GUID/name metadata but must omit storage\_sid.  
+External AD account creation/domain join, SPNs, key synchronization, directory synchronization, share/directory ACLs, and tenant readiness remain prerequisites. This input contains no credentials.
+
+Type:
+
+```hcl
+map(object({
+    active_directory_key           = optional(string, "")
+    default_share_level_permission = optional(string, "None")
+    directory_type                 = optional(string, "AADKERB")
+    storage_sid                    = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_capacity_reservation_groups"></a> [capacity\_reservation\_groups](#input\_capacity\_reservation\_groups)
+
+Description: Draft on-demand capacity reservation groups. Common resource fields apply; zones selects group availability zones.  
+reservations is keyed by reservation name, with capacity, vm\_size, and optional zone.  
+VMs/VMSS select the group through capacity\_reservation\_group\_key.  
+This draft treats child reservations as group-owned; BYOR groups do not authorize creation or mutation of their reservations.
+- creation\_enabled defaults true and combines with enabled\_resources.capacity\_reservation\_groups for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    reservations = optional(map(object({
+      capacity = number
+      vm_size  = string
+      zone     = optional(string, "")
+    })), {})
+    resource_group_key = optional(string, "")
+    tags               = optional(map(string))
+    zones              = optional(set(string), [])
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_data_disk_sets"></a> [data\_disk\_sets](#input\_data\_disk\_sets)
+
+Description: Draft reusable data-disk templates selected by VM/VMSS data\_disk\_set\_keys or through logical\_volumes.  
+Each VM or VMSS instance receives its own newly created disks; reusing a set does not share disk identities or create a clustered shared disk.  
+disks maps stable aliases to an integer lun (0-63, unique within a set), positive integer disk\_size\_gb, storage\_account\_type (default Premium\_ZRS), and caching (default None).  
+Supported types are Standard\_LRS, StandardSSD\_LRS/ZRS, Premium\_LRS/ZRS, PremiumV2\_LRS, and UltraSSD\_LRS. PremiumV2/Ultra require caching=None and have additional size/region/VM-size constraints not proven by this draft.  
+public\_network\_access defaults Disabled; network\_access\_policy defaults DenyAll. These control VHD import/export, not attached-VM disk I/O. AllowPrivate requires a valid existing Microsoft.Compute/diskAccesses disk\_access\_resource\_id; other policies must omit it. AllowAll requires explicit public access Enabled.  
+Disk Access and disk must share subscription/region; private import/export and encryption constraints require deployment-time verification. The disk-owning adapter must support these properties; they are not inline VM managedDisk API fields.  
+No existing disk is attached or formatted by these templates. Regional ZRS support, per-size disk limits, IOPS, throughput, encryption, guest initialization, and disk lifecycle require verified owner support. No silent LRS fallback is permitted.
+
+Type:
+
+```hcl
+map(object({
+    disks = map(object({
+      lun                     = number
+      disk_size_gb            = number
+      caching                 = optional(string, "None")
+      disk_access_resource_id = optional(string, "")
+      network_access_policy   = optional(string, "DenyAll")
+      public_network_access   = optional(string, "Disabled")
+      storage_account_type    = optional(string, "Premium_ZRS")
+    }))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_ddos_protection_plans"></a> [ddos\_protection\_plans](#input\_ddos\_protection\_plans)
+
+Description: Draft DDoS Network Protection plans selected by virtual\_networks/public\_ip\_addresses through ddos\_protection\_plan\_key.  
+creation\_enabled combines with enabled\_resources.ddos\_protection\_plans. is\_existing\_resource=true requires creation\_enabled=false, an explicit name, and a known resource\_group\_key, regardless of creation gates.  
+Managed plans may use the family naming template. location falls back to root location; supplied tags replace root tags.  
+Associations belong to the managed VNet/public-IP owner, not the plan. Referencing a plan never authorizes changes to an unmanaged consumer.  
+Disabled non-existing entries are unavailable. Changing ownership flags is not a state-preserving handoff.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    resource_group_key   = optional(string, "")
+    tags                 = optional(map(string))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_deployment_scripts"></a> [deployment\_scripts](#input\_deployment\_scripts)
+
+Description: Draft reusable Azure Deployment Scripts profiles selected by VM/VMSS deployment\_script\_keys, not VM Custom Script Extensions.  
+kind selects AzurePowerShell (default) or AzureCLI; runtime\_version pins a service-supported runtime. script\_uri is a credential-free HTTPS artifact URI; script\_sha256 pins its content.  
+The eventual adapter must run a trusted container-side bootstrap that verifies the digest before executing the artifact; script\_sha256 is not a native primaryScriptUri property.  
+managed\_identity\_key selects a user-assigned identity for the deployment-script container. environment\_variables contains nonsecret named values only; no passwords, tokens, SAS URLs, or inline secrets belong in these inputs.  
+os\_type identifies the target guest OS (Linux/Windows), not the container runtime. active\_directory\_key optionally selects shared AD metadata for joining; then join\_user and credential\_secret (Key Vault key, secret name, version) are required. computer\_ou\_path optionally overrides the domain OU.  
+The script retrieves credentials at runtime using its identity; Terraform must not read secret values. Generic non-domain scripts omit AD/join/credential fields.  
+creation\_enabled combines with enabled\_resources.deployment\_scripts and the owning VM/VMSS creation gates. The owner creates a script instance per selected compute target; these are profiles, not independently referenced Azure deployment-script resources.  
+cleanup\_preference is OnSuccess (default), Always, or OnExpiration. retention\_hours is 1-26 (default 24); timeout\_minutes is 1-1440 (default 30), serialized to ISO 8601 by the adapter. force\_update\_tag is an explicit rerun token, never a timestamp generated on every plan.  
+Azure Deployment Scripts execute in containers, not directly on the VM. Guest work requires an explicitly authorized orchestration operation, such as Run Command, least-privilege RBAC, network/secret access, and idempotent caller-owned code. Never mutate unmanaged target VMs.  
+A VMSS-targeted deployment script handles explicitly enumerated current instances only; it is not an automatic scale-out/domain-join mechanism. Future-instance enrollment and convergence need a separately verified lifecycle design before provisioning is implemented.  
+These draft descriptors do not execute scripts, issue guest commands, or prove artifact/runtime/identity readiness. Custom Script Extension is not selected by this contract.
+
+Type:
+
+```hcl
+map(object({
+    managed_identity_key = string
+    os_type              = string
+    runtime_version      = string
+    script_uri           = string
+    script_sha256        = string
+    active_directory_key = optional(string, "")
+    cleanup_preference   = optional(string, "OnSuccess")
+    computer_ou_path     = optional(string, "")
+    creation_enabled     = optional(bool, true)
+    credential_secret = optional(object({
+      key_vault_key  = string
+      secret_name    = string
+      secret_version = string
+    }))
+    environment_variables = optional(map(string), {})
+    force_update_tag      = optional(string, "")
+    join_user             = optional(string, "")
+    kind                  = optional(string, "AzurePowerShell")
+    retention_hours       = optional(number, 24)
+    timeout_minutes       = optional(number, 30)
+  }))
+```
+
+Default: `{}`
 
 ### <a name="input_enable_telemetry"></a> [enable\_telemetry](#input\_enable\_telemetry)
 
@@ -65,99 +871,1364 @@ Type: `bool`
 
 Default: `true`
 
-### <a name="input_ignore_body_changes"></a> [ignore\_body\_changes](#input\_ignore\_body\_changes)
+### <a name="input_enabled_resources"></a> [enabled\_resources](#input\_enabled\_resources)
 
-Description: Body paths, in dot notation, whose changes made outside Terraform are ignored for each AzAPI resource. Changes to this value take effect after the next apply.
+Description: Draft creation switches, keyed by resource family. The default map enables every supported family.  
+Supplying a map replaces the default: omitted families in that map are disabled, and {} disables all creation.  
+Enabling a family does not create resources without corresponding catalog entries.  
+Each entry also has creation\_enabled (default true); both switches must permit creation.  
+Azure resource catalogs use is\_existing\_resource=true with creation\_enabled=false for unmanaged references, independent of the family gate. VMSS is managed-only; peerings and service children have no unmanaged-reference mode.  
+The private\_endpoints catalog contains reusable configuration presets; its family gate controls nested endpoints on services. Storage child-family gates combine with the owning storage\_accounts gate.  
+Existing references require an explicit name and a valid parent key; is\_existing\_resource=true with creation\_enabled=true is invalid.  
+Disabling a managed resource in the future implementation can destroy it; this is not a pause-management feature.
 
-- `network_virtual_networks` - (Optional) Paths to ignore on the virtual network, for example `properties.dhcpOptions`.
+Type: `map(bool)`
+
+Default:
+
+```json
+{
+  "application_gateways": true,
+  "application_security_groups": true,
+  "capacity_reservation_groups": true,
+  "ddos_protection_plans": true,
+  "deployment_scripts": true,
+  "key_vaults": true,
+  "load_balancers": true,
+  "maintenance_configurations": true,
+  "managed_identities": true,
+  "nat_gateways": true,
+  "network_security_groups": true,
+  "network_security_perimeter_profiles": true,
+  "network_security_perimeters": true,
+  "private_dns_zones": true,
+  "private_endpoints": true,
+  "private_link_dns_zones": true,
+  "public_ip_addresses": true,
+  "resource_groups": true,
+  "route_tables": true,
+  "storage_accounts": true,
+  "storage_containers": true,
+  "storage_file_shares": true,
+  "storage_queues": true,
+  "storage_tables": true,
+  "subnets": true,
+  "virtual_machine_scale_sets": true,
+  "virtual_machines": true,
+  "virtual_network_peerings": true,
+  "virtual_networks": true,
+  "web_application_firewall_policies": true
+}
+```
+
+### <a name="input_health_probes"></a> [health\_probes](#input\_health\_probes)
+
+Description: Draft reusable health probes referenced by load-balancer rules and Application Gateway hosted sites through health\_probe\_key.  
+protocol accepts Tcp, Http, or Https; Application Gateway accepts only Http/Https. HTTP probes require an absolute request\_path.  
+port is 1-65535. interval\_seconds and timeout\_seconds are integer seconds; timeout must be less than interval. unhealthy\_threshold is an integer from 1 to 20.  
+host and status\_codes describe Application Gateway HTTP probing; load balancers do not consume them. This is a pattern-level profile, not a separately created resource.
 
 Type:
 
 ```hcl
-object({
-    network_virtual_networks = optional(list(string), [])
-  })
+map(object({
+    port                = number
+    protocol            = string
+    host                = optional(string, "")
+    interval_seconds    = optional(number, 30)
+    request_path        = optional(string, "")
+    timeout_seconds     = optional(number, 10)
+    unhealthy_threshold = optional(number, 3)
+    status_codes        = optional(set(string), ["200-399"])
+  }))
 ```
 
 Default: `{}`
 
-### <a name="input_resource_types"></a> [resource\_types](#input\_resource\_types)
+### <a name="input_key_vaults"></a> [key\_vaults](#input\_key\_vaults)
 
-Description: The AzAPI resource type and API version used for each resource.
-
-- `network_virtual_networks` - (Optional) The virtual network type. Defaults to `Microsoft.Network/virtualNetworks@2024-07-01`.
+Description: Draft Key Vaults with intended RBAC authorization. Common resource fields apply.  
+tenant\_id selects the vault tenant; sku\_name defaults to standard.  
+public\_network\_access defaults Disabled (Enabled/SecuredByPerimeter are explicit); purge\_protection\_enabled defaults true; soft\_delete\_retention\_days defaults to 90.  
+network\_security\_perimeter selects a root profile\_key and access\_mode (Enforced default; Learning/Audit are explicit non-enforcing modes). It requires a managed vault, an available profile beneath a managed perimeter, and public\_network\_access=SecuredByPerimeter.  
+private\_endpoints maps endpoint aliases to preset\_key (a key\_vaults/vault preset), subnet\_key, optional application\_security\_group\_keys, creation\_enabled, name, optional resource\_group\_key (defaults to the vault parent), and private\_dns\_zone\_group\_manage.  
+Nested endpoints combine the owning vault, endpoint, and private\_endpoints family creation gates. private\_dns\_zone\_group\_manage=false delegates zone-group ownership to policy.  
+Endpoint lock\_key optionally overrides the vault lock descriptor; empty inherits it, and an explicitly disabled descriptor opts out.  
+role\_assignments maps role aliases to role\_definition\_id\_or\_name and nested entities. Each entity selects exactly one existing security\_group\_object\_id (GUID) or available managed\_identity\_key.  
+The owning AVM module manages assignments; existing vault references cannot request assignments or endpoints. Group existence/tenant membership requires deployment-time verification.  
+Secret values, certificate material, and key data-plane operations are not part of this draft.  
+BYOR references never change vault properties or authorization.
+- creation\_enabled defaults true and combines with enabled\_resources.key\_vaults for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
 
 Type:
 
 ```hcl
-object({
-    network_virtual_networks = optional(string, "Microsoft.Network/virtualNetworks@2024-07-01")
-  })
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    private_endpoints = optional(map(object({
+      preset_key                      = string
+      subnet_key                      = string
+      application_security_group_keys = optional(set(string), [])
+      creation_enabled                = optional(bool, true)
+      lock_key                        = optional(string, "")
+      name                            = optional(string, "")
+      private_dns_zone_group_manage   = optional(bool, true)
+      resource_group_key              = optional(string, "")
+    })), {})
+    public_network_access = optional(string, "Disabled")
+    network_security_perimeter = optional(object({
+      profile_key = string
+      access_mode = optional(string, "Enforced")
+    }))
+    purge_protection_enabled = optional(bool, true)
+    resource_group_key       = optional(string, "")
+    role_assignments = optional(map(object({
+      role_definition_id_or_name = string
+      entities = map(object({
+        security_group_object_id = optional(string, "")
+        managed_identity_key     = optional(string, "")
+      }))
+    })), {})
+    sku_name                   = optional(string, "standard")
+    soft_delete_retention_days = optional(number, 90)
+    tags                       = optional(map(string))
+    tenant_id                  = optional(string, "")
+  }))
 ```
 
 Default: `{}`
 
-### <a name="input_retry"></a> [retry](#input\_retry)
+### <a name="input_load_balancers"></a> [load\_balancers](#input\_load\_balancers)
 
-Description: Retry configuration applied to every AzAPI resource in the module. Defaults to `null` (no custom retry).
-
-- `error_message_regex` - (Optional) Regular expressions matching error messages that trigger a retry.
-- `interval_seconds` - (Optional) Initial interval between retries, in seconds.
-- `max_interval_seconds` - (Optional) Maximum interval between retries, in seconds.
+Description: Draft load balancers. Common resource fields apply.
+- frontend\_ip\_configurations selects a public\_ip\_address\_key or subnet\_key with optional private\_ip\_address.
+- backend\_pools is keyed by pool alias. membership\_mode is Nic (default) or Ip.  
+  Nic pools remain present with no addresses and receive members only through VM/VMSS NIC IP configurations.  
+  Ip pools use ip\_addresses and virtual\_network\_key; the same pool must not mix ownership modes.
+- rules supplies ports/protocol and references local frontends/pools and an optional reusable health\_probe\_key from health\_probes.
+- Public frontends require a Standard public IP; StandardV2 public IPs are reserved for StandardV2 NAT gateways.  
+This first draft does not expose every LB option or validate all rule references.
+- creation\_enabled defaults true and combines with enabled\_resources.load\_balancers for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, NIC, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
 
 Type:
 
 ```hcl
-object({
-    error_message_regex  = optional(list(string))
-    interval_seconds     = optional(number)
-    max_interval_seconds = optional(number)
-  })
+map(object({
+    backend_pools = optional(map(object({
+      membership_mode     = optional(string, "Nic")
+      ip_addresses        = optional(set(string), [])
+      virtual_network_key = optional(string, "")
+    })), {})
+    creation_enabled = optional(bool, true)
+    frontend_ip_configurations = optional(map(object({
+      private_ip_address    = optional(string, "")
+      public_ip_address_key = optional(string, "")
+      subnet_key            = optional(string, "")
+    })), {})
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    resource_group_key   = optional(string, "")
+    rules = optional(map(object({
+      backend_pool_key              = string
+      backend_port                  = number
+      frontend_ip_configuration_key = string
+      frontend_port                 = number
+      protocol                      = string
+      health_probe_key              = optional(string, "")
+    })), {})
+    tags = optional(map(string))
+  }))
 ```
+
+Default: `{}`
+
+### <a name="input_location"></a> [location](#input\_location)
+
+Description: The Azure region for the module's telemetry deployment. May be omitted when telemetry is disabled.
+
+Type: `string`
 
 Default: `null`
 
+### <a name="input_logical_volumes"></a> [logical\_volumes](#input\_logical\_volumes)
+
+Description: Draft reusable guest-volume descriptors selected by VM/VMSS logical\_volume\_keys. data\_disk\_set\_key selects newly created per-instance data disks.  
+Exactly one OS-specific object is required: Linux describes LVM volume\_group\_name/logical\_volume\_name, absolute non-root mount\_path, and xfs/ext4 filesystem; Windows describes Storage Spaces pool\_name/virtual\_disk\_name, drive\_letter D-Z, and NTFS/ReFS filesystem.  
+layout is Striped (default, at least two disks) or Linear. Striping/RAID0 improves aggregate performance but adds no redundancy; disk-level ZRS does not make the guest volume a backup.  
+initialize\_empty\_disks defaults false. Future guest initialization requires explicit true and verified empty module-created disks; never format an existing filesystem, attached external disk, OS disk, or unrelated LUN.  
+Declaring a volume selects its disk set even when initialization is disabled. Disk-set reuse produces independent per-instance volumes, never one writable volume shared across instances.  
+Guest automation is not implemented. Future Linux LVM/Windows Storage Spaces adapters must be idempotent, identify exact LUNs, avoid occupied mount points/drive letters and duplicate volume writers, and validate VM-size/storage limits.
+
+Type:
+
+```hcl
+map(object({
+    data_disk_set_key      = string
+    initialize_empty_disks = optional(bool, false)
+    layout                 = optional(string, "Striped")
+    linux = optional(object({
+      logical_volume_name = string
+      mount_path          = string
+      volume_group_name   = string
+      filesystem          = optional(string, "xfs")
+    }))
+    windows = optional(object({
+      drive_letter      = string
+      pool_name         = string
+      virtual_disk_name = string
+      filesystem        = optional(string, "NTFS")
+    }))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_maintenance_configurations"></a> [maintenance\_configurations](#input\_maintenance\_configurations)
+
+Description: Draft maintenance configurations. Common resource fields apply; maintenance\_scope defaults to InGuestPatch.  
+window\_key optionally selects a reusable maintenance\_windows entry containing scheduling settings.  
+VM/VMSS maintenance\_configuration\_keys select assignments.  
+Patch classifications, reboot policy, and dynamic scopes are deferred, so this is not yet a complete patching configuration.
+- creation\_enabled defaults true and combines with enabled\_resources.maintenance\_configurations for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    maintenance_scope    = optional(string, "InGuestPatch")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    resource_group_key   = optional(string, "")
+    tags                 = optional(map(string))
+    window_key           = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_maintenance_windows"></a> [maintenance\_windows](#input\_maintenance\_windows)
+
+Description: Draft reusable maintenance schedules selected through maintenance\_configurations[*].window\_key.  
+start\_date\_time and optional expiration\_date\_time use Azure Maintenance local wall-clock syntax YYYY-MM-DD HH:mm, interpreted in time\_zone.  
+duration uses HH:mm, from 00:01 through 23:59. The consuming maintenance configuration validates scope-specific bounds (InGuestPatch 01:30-03:55, Host at least 02:00, OSImage at least 05:00).  
+recur\_every uses Azure Maintenance recurrence syntax; time\_zone uses an Azure-supported time-zone name.  
+This draft validates date/duration syntax and chronological order, not Azure's complete recurrence grammar, DST behavior, or time-zone catalog.
+
+Type:
+
+```hcl
+map(object({
+    duration             = string
+    recur_every          = string
+    start_date_time      = string
+    time_zone            = string
+    expiration_date_time = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_managed_identities"></a> [managed\_identities](#input\_managed\_identities)
+
+Description: Draft user-assigned managed identities. Compute and gateways select these aliases through their identity-key fields.  
+This catalog is distinct from the canonical managed\_identities attachment interface on an AVM resource module.  
+role\_assignments grants access ON this identity, not permissions held BY it on other services. Configure those assignments on the destination service.  
+Each role alias supplies role\_definition\_id\_or\_name and an entities map; each entity selects exactly one existing security\_group\_object\_id (GUID) or available managed\_identity\_key. Assignments are owned by the identity's AVM module; existing scope references cannot request them.
+- creation\_enabled defaults true and combines with enabled\_resources.managed\_identities for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    resource_group_key   = optional(string, "")
+    role_assignments = optional(map(object({
+      role_definition_id_or_name = string
+      entities = map(object({
+        security_group_object_id = optional(string, "")
+        managed_identity_key     = optional(string, "")
+      }))
+    })), {})
+    tags = optional(map(string))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_naming_context"></a> [naming\_context](#input\_naming\_context)
+
+Description: Draft literal token values for naming\_conventions, for example workload, environment, region, and suffix.  
+The reserved resource\_key token is the resource's map key and cannot be overridden here.  
+Templates are literal substitutions, not Terraform expressions. No names are rendered in this draft.
+
+Type: `map(string)`
+
+Default: `{}`
+
+### <a name="input_naming_conventions"></a> [naming\_conventions](#input\_naming\_conventions)
+
+Description: Draft family-specific naming templates. Each attribute selects that family's template; omitted attributes use the defaults shown in the type.  
+Precedence is an explicit resource name, then the supplied family template, then the family default.  
+Tokens use {token}; resource\_key comes from the resource map, and other tokens come from naming\_context.  
+Existing resources are never renamed. Defaults are starting points, not guarantees of Azure validity or global uniqueness.  
+Rendering, missing-token checks, collision detection, and family-specific Azure name validation are not implemented yet.
+
+Type:
+
+```hcl
+object({
+    application_gateways              = optional(string, "agw-{resource_key}")
+    application_security_groups       = optional(string, "asg-{resource_key}")
+    capacity_reservation_groups       = optional(string, "crg-{resource_key}")
+    ddos_protection_plans             = optional(string, "ddos-{resource_key}")
+    key_vaults                        = optional(string, "kv-{resource_key}")
+    load_balancers                    = optional(string, "lb-{resource_key}")
+    maintenance_configurations        = optional(string, "mc-{resource_key}")
+    managed_identities                = optional(string, "id-{resource_key}")
+    nat_gateways                      = optional(string, "nat-{resource_key}")
+    network_security_groups           = optional(string, "nsg-{resource_key}")
+    network_security_perimeters       = optional(string, "nsp-{resource_key}")
+    private_dns_zones                 = optional(string, "{resource_key}")
+    private_endpoints                 = optional(string, "pe-{resource_key}")
+    private_link_dns_zones            = optional(string, "{resource_key}")
+    public_ip_addresses               = optional(string, "pip-{resource_key}")
+    resource_groups                   = optional(string, "rg-{resource_key}")
+    route_tables                      = optional(string, "rt-{resource_key}")
+    storage_accounts                  = optional(string, "st{resource_key}")
+    subnets                           = optional(string, "snet-{resource_key}")
+    virtual_machine_scale_sets        = optional(string, "vmss-{resource_key}")
+    virtual_machines                  = optional(string, "vm-{resource_key}")
+    virtual_networks                  = optional(string, "vnet-{resource_key}")
+    web_application_firewall_policies = optional(string, "waf-{resource_key}")
+  })
+```
+
+Default: `{}`
+
+### <a name="input_nat_gateways"></a> [nat\_gateways](#input\_nat\_gateways)
+
+Description: Draft NAT gateways. public\_ip\_address\_keys selects public\_ip\_addresses; subnets select NAT gateways through nat\_gateway\_key.  
+idle\_timeout\_in\_minutes defaults to 4; zones selects availability zones.  
+sku accepts Standard or StandardV2 and must match every referenced public IP's SKU. StandardV2 is zone-redundant; omit zones or supply all three zones. Regional support must be verified before deployment.
+- creation\_enabled defaults true and combines with enabled\_resources.nat\_gateways for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled        = optional(bool, true)
+    idle_timeout_in_minutes = optional(number, 4)
+    is_existing_resource    = optional(bool, false)
+    location                = optional(string, "")
+    lock_key                = optional(string, "")
+    name                    = optional(string, "")
+    public_ip_address_keys  = optional(set(string), [])
+    resource_group_key      = optional(string, "")
+    sku                     = optional(string, "Standard")
+    tags                    = optional(map(string))
+    zones                   = optional(set(string), [])
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_network_address_spaces"></a> [network\_address\_spaces](#input\_network\_address\_spaces)
+
+Description: Draft aliases for individual IP addresses, CIDR prefixes, or Azure service tags used by network security rule address\_space selectors.
+
+Type: `map(string)`
+
+Default: `{}`
+
+### <a name="input_network_ports"></a> [network\_ports](#input\_network\_ports)
+
+Description: Draft port aliases used by network security rules, for example https = "443" or ephemeral = "49152-65535".
+
+Type: `map(string)`
+
+Default: `{}`
+
+### <a name="input_network_security_groups"></a> [network\_security\_groups](#input\_network\_security\_groups)
+
+Description: Draft NSGs. Common creation, reference, naming, location, resource\_group\_key, and tag semantics apply.  
+security\_rules is an unordered set of network\_security\_rules keys. Rules carry explicit priorities; lower priorities are evaluated first and must be unique per direction within each NSG.  
+Existing NSGs are reference-only. Rule attachment is not implemented yet.
+- creation\_enabled defaults true and combines with enabled\_resources.network\_security\_groups for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, NIC, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    resource_group_key   = optional(string, "")
+    security_rules       = optional(set(string), [])
+    tags                 = optional(map(string))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_network_security_perimeter_access_rules"></a> [network\_security\_perimeter\_access\_rules](#input\_network\_security\_perimeter\_access\_rules)
+
+Description: Draft reusable NSP access-rule descriptors. Profiles select access\_rule\_keys; each rule is materialized by its profile owner.  
+direction is Inbound or Outbound. Inbound selects either address\_prefixes (CIDRs) or subscription\_keys from subscriptions; Outbound selects fully\_qualified\_domain\_names.  
+Exactly one selector category is required. Subscription GUIDs are translated to subscription ARM IDs by the future adapter.  
+Unsupported email, phone-number, and service-tag rule types are deliberately not exposed. Private Link traffic is separate from NSP public-access rules.
+
+Type:
+
+```hcl
+map(object({
+    direction                    = string
+    address_prefixes             = optional(set(string), [])
+    fully_qualified_domain_names = optional(set(string), [])
+    subscription_keys            = optional(set(string), [])
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_network_security_perimeter_profiles"></a> [network\_security\_perimeter\_profiles](#input\_network\_security\_perimeter\_profiles)
+
+Description: Draft root-level NSP profiles. network\_security\_perimeter\_key selects the actual parent; access\_rule\_keys selects reusable network\_security\_perimeter\_access\_rules.  
+creation\_enabled combines with enabled\_resources.network\_security\_perimeter\_profiles; active creation requires an available module-managed perimeter.  
+is\_existing\_resource=true requires creation\_enabled=false, an explicit name, a known parent, and no access\_rule\_keys. Referencing an unmanaged profile does not authorize rule mutation.  
+Managed profile names default to the map key. Storage accounts and Key Vaults opt in through network\_security\_perimeter.profile\_key and access\_mode.  
+An association may reference an existing profile only when its perimeter is managed here, because the association is a child of that perimeter.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    access_rule_keys               = optional(set(string), [])
+    creation_enabled               = optional(bool, true)
+    is_existing_resource           = optional(bool, false)
+    lock_key                       = optional(string, "")
+    name                           = optional(string, "")
+    network_security_perimeter_key = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_network_security_perimeters"></a> [network\_security\_perimeters](#input\_network\_security\_perimeters)
+
+Description: Draft Network Security Perimeters. Common resource fields apply.  
+Profiles live in network\_security\_perimeter\_profiles and select reusable network\_security\_perimeter\_access\_rules.  
+Storage accounts and Key Vaults opt in through their network\_security\_perimeter object; the perimeter owner must create those associations.  
+Service eligibility, regional support, identity prerequisites, and control/data-plane sequencing require deployment-time verification.  
+An existing perimeter does not authorize creation or mutation of its profiles, rules, or associations.
+- creation\_enabled defaults true and combines with enabled\_resources.network\_security\_perimeters for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    resource_group_key   = optional(string, "")
+    tags                 = optional(map(string))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_network_security_rules"></a> [network\_security\_rules](#input\_network\_security\_rules)
+
+Description: Draft reusable AzRI-style traffic rules, keyed by aliases referenced in each NSG's security\_rules set.
+- priority is an explicit integer from 100 to 4096. Priorities must be unique within each NSG and direction; set ordering has no significance.
+- Define exactly one of allow.in, allow.out, deny.in, or deny.out per alias. Its from and to blocks describe source and destination, respectively, regardless of direction.
+- Each endpoint selects at most one address source: address\_space selects network\_address\_spaces; network.name selects a virtual\_networks key; subnet.network\_name and subnet.subnet\_name select the parent VNet key and the subnet key.
+- vm\_set.name uses the legacy selector spelling and refers to the application\_security\_groups key for a server group, not a VMSS name or ARM ID. The servers join that group through their NIC IP configuration's application\_security\_group\_keys.
+- protocol defaults to "*". Rule-level port\_names selects destination port aliases; from.port\_names selects source port aliases. Omitted port lists match any port; an endpoint with no address selector matches any address.  
+The catalog validates input relationships only. Rule expansion, selector availability, and Azure provisioning are not wired.
+
+Type:
+
+```hcl
+map(object({
+    allow = optional(object({
+      in = optional(object({
+        from = optional(object({
+          address_space = optional(string)
+          network       = optional(object({ name = string }))
+          port_names    = optional(set(string), [])
+          subnet        = optional(object({ network_name = string, subnet_name = string }))
+          vm_set        = optional(object({ name = string }))
+        }))
+        to = optional(object({
+          address_space = optional(string)
+          network       = optional(object({ name = string }))
+          subnet        = optional(object({ network_name = string, subnet_name = string }))
+          vm_set        = optional(object({ name = string }))
+        }))
+      }))
+      out = optional(object({
+        from = optional(object({
+          address_space = optional(string)
+          network       = optional(object({ name = string }))
+          port_names    = optional(set(string), [])
+          subnet        = optional(object({ network_name = string, subnet_name = string }))
+          vm_set        = optional(object({ name = string }))
+        }))
+        to = optional(object({
+          address_space = optional(string)
+          network       = optional(object({ name = string }))
+          subnet        = optional(object({ network_name = string, subnet_name = string }))
+          vm_set        = optional(object({ name = string }))
+        }))
+      }))
+    }), {})
+    deny = optional(object({
+      in = optional(object({
+        from = optional(object({
+          address_space = optional(string)
+          network       = optional(object({ name = string }))
+          port_names    = optional(set(string), [])
+          subnet        = optional(object({ network_name = string, subnet_name = string }))
+          vm_set        = optional(object({ name = string }))
+        }))
+        to = optional(object({
+          address_space = optional(string)
+          network       = optional(object({ name = string }))
+          subnet        = optional(object({ network_name = string, subnet_name = string }))
+          vm_set        = optional(object({ name = string }))
+        }))
+      }))
+      out = optional(object({
+        from = optional(object({
+          address_space = optional(string)
+          network       = optional(object({ name = string }))
+          port_names    = optional(set(string), [])
+          subnet        = optional(object({ network_name = string, subnet_name = string }))
+          vm_set        = optional(object({ name = string }))
+        }))
+        to = optional(object({
+          address_space = optional(string)
+          network       = optional(object({ name = string }))
+          subnet        = optional(object({ network_name = string, subnet_name = string }))
+          vm_set        = optional(object({ name = string }))
+        }))
+      }))
+    }), {})
+    port_names = optional(set(string), [])
+    priority   = number
+    protocol   = optional(string, "*")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_private_dns_zones"></a> [private\_dns\_zones](#input\_private\_dns\_zones)
+
+Description: Draft ordinary private DNS zones, separate from private\_link\_dns\_zones. Common resource fields apply except location (zones are global).  
+name is the DNS zone name; the default naming template uses the map key unchanged.  
+virtual\_network\_links is keyed by link name with virtual\_network\_key, registration\_enabled, and resolution\_policy (Default only).  
+NxDomainRedirect is supported only for Private Link-associated zones; configure those through private\_link\_dns\_zones.  
+Private Link presets select private\_link\_dns\_zones instead of this catalog.  
+BYOR zones are reference-only; links and records on existing zones are prohibited.
+- creation\_enabled defaults true and combines with enabled\_resources.private\_dns\_zones for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- tags replaces root tags when supplied and applies only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    resource_group_key   = optional(string, "")
+    tags                 = optional(map(string))
+    virtual_network_links = optional(map(object({
+      registration_enabled = optional(bool, false)
+      resolution_policy    = optional(string, "Default")
+      virtual_network_key  = string
+    })), {})
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_private_endpoints"></a> [private\_endpoints](#input\_private\_endpoints)
+
+Description: Draft reusable Private Link presets, not endpoint instances. Each alias maps resource\_type and subresource\_name to one private\_link\_dns\_zones entry.  
+resource\_type selects storage\_accounts or key\_vaults. Storage subresources select the blob, dfs, file, queue, table, or web service (and supported secondary services); Key Vault uses vault.  
+Each service's nested private\_endpoints map selects a preset\_key, subnet\_key, optional ASG keys, and endpoint instance settings. The owning service creates the endpoint through its supported AVM interface.  
+These presets have no creation/ownership flags, target ARM IDs, subnet, or resource-group identity. enabled\_resources.private\_endpoints gates nested endpoint creation, not preset definitions.
+
+Type:
+
+```hcl
+map(object({
+    resource_type             = string
+    subresource_name          = string
+    private_link_dns_zone_key = string
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_private_link_dns_zones"></a> [private\_link\_dns\_zones](#input\_private\_link\_dns\_zones)
+
+Description: Draft private DNS zones dedicated to Private Link, separate from ordinary private\_dns\_zones.  
+private\_endpoints presets select these aliases; name supplies the cloud-appropriate Private Link zone (or uses the family naming template).  
+creation\_enabled defaults true and combines with enabled\_resources.private\_link\_dns\_zones. is\_existing\_resource defaults false; true requires creation\_enabled=false, an explicit non-empty name, and a known resource\_group\_key regardless of family gates.  
+virtual\_network\_links selects VNet keys; Private Link zones cannot enable auto-registration. resolution\_policy defaults NxDomainRedirect (public fallback on NXDOMAIN); Default disables fallback. Azure supports fallback only for zones associated with Private Link resources. tags replaces root tags when supplied.  
+Existing references do not import resources or authorize zone/link/record changes. Disabled non-existing entries may omit identity and are unavailable to dependants.  
+Switching a managed zone to existing/disabled can destroy it; safe ownership changes require a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    resource_group_key   = optional(string, "")
+    tags                 = optional(map(string))
+    virtual_network_links = optional(map(object({
+      registration_enabled = optional(bool, false)
+      resolution_policy    = optional(string, "NxDomainRedirect")
+      virtual_network_key  = string
+    })), {})
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_public_ip_addresses"></a> [public\_ip\_addresses](#input\_public\_ip\_addresses)
+
+Description: Draft public IPs, referenced by load balancers, NAT gateways, and application gateways.  
+sku defaults to Standard; zones is the requested availability-zone set. Allocation is intended to be static for Standard IPs.  
+sku accepts Standard or StandardV2. StandardV2 is zone-redundant and currently usable only with StandardV2 NAT gateways, not load balancers or Application Gateway.  
+ddos\_protection\_mode accepts Disabled, Enabled, or VirtualNetworkInherited. Enabled without a plan selects IP Protection. Select a created/existing ddos\_protection\_plans entry through ddos\_protection\_plan\_key, or a direct ddos\_protection\_plan\_resource\_id, not both; either requires Enabled.  
+StandardV2 DDoS protection is subject to Azure's regional/preview availability; validation does not establish regional availability.
+- creation\_enabled defaults true and combines with enabled\_resources.public\_ip\_addresses for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled                 = optional(bool, true)
+    ddos_protection_mode             = optional(string, "VirtualNetworkInherited")
+    ddos_protection_plan_key         = optional(string, "")
+    ddos_protection_plan_resource_id = optional(string, "")
+    is_existing_resource             = optional(bool, false)
+    location                         = optional(string, "")
+    lock_key                         = optional(string, "")
+    name                             = optional(string, "")
+    resource_group_key               = optional(string, "")
+    sku                              = optional(string, "Standard")
+    tags                             = optional(map(string))
+    zones                            = optional(set(string), [])
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_resource_groups"></a> [resource\_groups](#input\_resource\_groups)
+
+Description: Draft resource groups, keyed by stable aliases. Not yet provisioned by this module.
+- is\_existing\_resource identifies a reference to a resource group not managed by this module; defaults to false.
+- creation\_enabled controls per-entry creation eligibility; defaults to true. The resource\_groups family gate must also permit creation.
+- is\_existing\_resource=false and creation\_enabled=true selects creation when the family gate permits it.
+- is\_existing\_resource=false and creation\_enabled=false disables the entry; it is unavailable to dependants.
+- is\_existing\_resource=true requires creation\_enabled=false and remains reference-only regardless of the family gate.
+- is\_existing\_resource=true and creation\_enabled=true is invalid.
+- subscription\_key selects a GUID from subscriptions for both creation and existing references; the proposed parent is /subscriptions/<GUID>.
+- name is required explicitly for an existing reference; for creation it overrides the family naming template.
+- Existing references use subscription\_key and name as their identity. Referencing does not import the resource or grant management of its properties or children.
+- location falls back to the root location and applies only to creation.
+- tags overrides the root tags when supplied; an empty map means no tags.  
+Existing references require a valid subscription\_key and a non-empty name even when the family gate is disabled.  
+Disabled non-existing entries may omit subscription\_key and name. Existing references may omit creation-only fields.  
+Switching a previously managed entry to disabled or existing can plan its destruction. These flags do not pause management or safely relinquish ownership; a separate state-preserving transition is required.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    lock_key             = optional(string, "")
+    name                 = optional(string, "")
+    subscription_key     = optional(string, "")
+    tags                 = optional(map(string))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_resource_locks"></a> [resource\_locks](#input\_resource\_locks)
+
+Description: Draft reusable management-lock descriptors selected by resource lock\_key.  
+enabled defaults true; false explicitly disables the selected descriptor. kind is CanNotDelete (default) or ReadOnly.  
+An empty lock\_key means no lock. Enabled locks may target only resources managed by this module, including managed resources in existing resource groups.  
+The eventual resource-owning AVM adapter must translate the descriptor to its canonical lock interface; this map creates no standalone locks.  
+ReadOnly can prevent normal operations; inherited locks and eventual consistency affect updates and teardown. Locks protect ARM operations, not storage data-plane contents.
+
+Type:
+
+```hcl
+map(object({
+    enabled = optional(bool, true)
+    kind    = optional(string, "CanNotDelete")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_route_tables"></a> [route\_tables](#input\_route\_tables)
+
+Description: Draft route tables. Common resource fields apply; subnets reference these map keys.  
+bgp\_route\_propagation\_enabled controls learned routes. routes is a set of keys from the reusable routes catalog.  
+Route definitions are applied by the owning route table; a reusable definition does not independently create an Azure resource.  
+No routes or associations are written for BYOR entries.
+- creation\_enabled defaults true and combines with enabled\_resources.route\_tables for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    bgp_route_propagation_enabled = optional(bool, true)
+    creation_enabled              = optional(bool, true)
+    is_existing_resource          = optional(bool, false)
+    location                      = optional(string, "")
+    lock_key                      = optional(string, "")
+    name                          = optional(string, "")
+    resource_group_key            = optional(string, "")
+    routes                        = optional(set(string), [])
+    tags                          = optional(map(string))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_routes"></a> [routes](#input\_routes)
+
+Description: Draft reusable route definitions selected by route\_tables[*].routes. Keys are stable aliases; name optionally overrides the route name.  
+address\_prefix is a CIDR prefix or Azure service tag. next\_hop\_type accepts VirtualNetworkGateway, VnetLocal, Internet, VirtualAppliance, or None.  
+next\_hop\_in\_ip\_address is required only for VirtualAppliance and must be an IPv4 address. Service-tag availability is checked by Azure at deployment, not by this draft.
+
+Type:
+
+```hcl
+map(object({
+    address_prefix         = string
+    next_hop_type          = string
+    name                   = optional(string, "")
+    next_hop_in_ip_address = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_storage_accounts"></a> [storage\_accounts](#input\_storage\_accounts)
+
+Description: Draft storage accounts. Common resource fields apply.  
+account\_kind, account\_tier, and account\_replication\_type default to StorageV2, Standard, and ZRS. Explicit names for new accounts must be 3-24 lowercase letters/digits.  
+public\_network\_access defaults Disabled and accepts Enabled, Disabled, or SecuredByPerimeter; shared\_access\_key\_enabled defaults false.  
+network\_security\_perimeter optionally selects a root profile\_key and access\_mode (Enforced default, Learning/Audit explicit). Opt-in requires a managed account, a managed available perimeter/profile association scope, and public\_network\_access=SecuredByPerimeter. Learning/Audit are not enforcement.  
+storage\_containers, storage\_tables, storage\_queues, and storage\_file\_shares select account keys to fan out child creation through the account-owning AVM module.  
+file\_share\_billing\_model accepts paygo (Standard StorageV2), provisioned\_v1 (Premium FileStorage), or provisioned\_v2 (Standard/Premium FileStorage, using the corresponding V2 SKU name). Availability varies by region.  
+azure\_files\_authentication\_key selects azure\_files\_authentication; it configures SMB identity settings, not the external AD domain-join workflow.  
+private\_endpoints maps endpoint aliases to preset\_key, subnet\_key, optional application\_security\_group\_keys, creation\_enabled, name, optional resource\_group\_key (defaults to the account's parent), and private\_dns\_zone\_group\_manage.  
+Presets must target storage\_accounts and a service supported by this account kind. Endpoints are created only when the account, endpoint, and family gates permit creation.  
+private\_dns\_zone\_group\_manage=false delegates DNS integration to policy; the preset still identifies the intended zone but this module must not write its zone group.  
+Endpoint lock\_key optionally overrides the account lock descriptor; empty inherits it, and an explicitly disabled descriptor opts out.  
+role\_assignments maps arbitrary role aliases to role\_definition\_id\_or\_name and an entities map. Each entity selects exactly one existing security\_group\_object\_id (GUID) or available managed\_identity\_key; groups are not created or discovered by this draft.  
+Role assignments remain owned by the account's AVM interface. Existing account references cannot request child resources, endpoint creation, or role assignments.  
+BYOR references never change account properties or create service children.
+- creation\_enabled defaults true and combines with enabled\_resources.storage\_accounts for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    account_kind                   = optional(string, "StorageV2")
+    account_replication_type       = optional(string, "ZRS")
+    account_tier                   = optional(string, "Standard")
+    creation_enabled               = optional(bool, true)
+    azure_files_authentication_key = optional(string, "")
+    file_share_billing_model       = optional(string, "paygo")
+    is_existing_resource           = optional(bool, false)
+    location                       = optional(string, "")
+    lock_key                       = optional(string, "")
+    name                           = optional(string, "")
+    network_security_perimeter = optional(object({
+      profile_key = string
+      access_mode = optional(string, "Enforced")
+    }))
+    private_endpoints = optional(map(object({
+      preset_key                      = string
+      subnet_key                      = string
+      application_security_group_keys = optional(set(string), [])
+      creation_enabled                = optional(bool, true)
+      lock_key                        = optional(string, "")
+      name                            = optional(string, "")
+      private_dns_zone_group_manage   = optional(bool, true)
+      resource_group_key              = optional(string, "")
+    })), {})
+    public_network_access = optional(string, "Disabled")
+    resource_group_key    = optional(string, "")
+    role_assignments = optional(map(object({
+      role_definition_id_or_name = string
+      entities = map(object({
+        security_group_object_id = optional(string, "")
+        managed_identity_key     = optional(string, "")
+      }))
+    })), {})
+    shared_access_key_enabled = optional(bool, false)
+    tags                      = optional(map(string))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_storage_containers"></a> [storage\_containers](#input\_storage\_containers)
+
+Description: Draft reusable private blob-container definitions. storage\_account\_keys fans the definition out to managed StorageV2, BlobStorage, or BlockBlobStorage accounts.  
+name defaults to the map key and must be 3-63 lowercase letters/digits/single hyphens, beginning/ending with a letter/digit. Reserved system-container names are not modeled.  
+creation\_enabled and the storage\_containers/storage\_accounts family/account gates control creation; metadata is optional. Public blob access is not exposed.  
+Existing account references cannot receive children. The owning storage AVM module must create children; this map is not independent ownership of an account.
+
+Type:
+
+```hcl
+map(object({
+    storage_account_keys = set(string)
+    creation_enabled     = optional(bool, true)
+    metadata             = optional(map(string), {})
+    name                 = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_storage_file_shares"></a> [storage\_file\_shares](#input\_storage\_file\_shares)
+
+Description: Draft reusable classic Azure Files shares fanned out through storage\_account\_keys to managed StorageV2 or FileStorage accounts.  
+name defaults to the key and uses the same 3-63 character lowercase/single-hyphen rules as containers. creation\_enabled combines with storage\_file\_shares/storage\_accounts family/account gates; metadata is optional.  
+enabled\_protocol selects SMB or NFS. This draft supports NFS only on Premium FileStorage with LRS/ZRS; HDD NFS preview is not modeled. NFS does not consume SMB authentication profiles.  
+quota\_gib is a positive integer up to 262144 GiB (v1/paygo at most 102400). Azure imposes additional protocol, SKU, and regional limits.  
+access\_tier is optional: paygo supports TransactionOptimized/Hot/Cool; provisioned\_v1 supports Premium. Omit it for provisioned\_v2.  
+provisioned\_iops and provisioned\_throughput\_mibps are optional positive integers only for provisioned\_v2. Actual permitted values depend on SKU, quota, and region and require deployment-time verification.  
+FileStorage billing/SKU compatibility is declared on the account. AD/Entra SMB configuration is selected there through azure\_files\_authentication\_key; it does not perform external domain join.  
+Existing account references cannot receive shares. The account-owning AVM module must implement child creation.
+
+Type:
+
+```hcl
+map(object({
+    storage_account_keys         = set(string)
+    access_tier                  = optional(string, "")
+    creation_enabled             = optional(bool, true)
+    enabled_protocol             = optional(string, "SMB")
+    metadata                     = optional(map(string), {})
+    name                         = optional(string, "")
+    provisioned_iops             = optional(number)
+    provisioned_throughput_mibps = optional(number)
+    quota_gib                    = optional(number, 100)
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_storage_queues"></a> [storage\_queues](#input\_storage\_queues)
+
+Description: Draft reusable queue definitions fanned out through storage\_account\_keys to managed Standard StorageV2 accounts.  
+name defaults to the map key and must be 3-63 lowercase letters/digits/single hyphens, beginning/ending with a letter/digit. metadata is optional.  
+creation\_enabled combines with storage\_queues/storage\_accounts family/account gates; existing account references cannot receive queues. Children remain owned by the account's AVM module.
+
+Type:
+
+```hcl
+map(object({
+    storage_account_keys = set(string)
+    creation_enabled     = optional(bool, true)
+    metadata             = optional(map(string), {})
+    name                 = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_storage_tables"></a> [storage\_tables](#input\_storage\_tables)
+
+Description: Draft reusable table definitions fanned out through storage\_account\_keys to managed Standard StorageV2 accounts.  
+name defaults to the map key and must be 3-63 alphanumeric characters beginning with a letter. Names are case-insensitive.  
+creation\_enabled combines with storage\_tables/storage\_accounts family/account gates; existing account references cannot receive tables. Children remain owned by the account's AVM module.
+
+Type:
+
+```hcl
+map(object({
+    storage_account_keys = set(string)
+    creation_enabled     = optional(bool, true)
+    name                 = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_subnets"></a> [subnets](#input\_subnets)
+
+Description: Draft subnets. virtual\_network\_key selects the actual parent from virtual\_networks, not a resource group.
+- address\_prefixes contains subnet CIDRs; name overrides the family template.
+- network\_security\_group\_key, route\_table\_key, and nat\_gateway\_key select optional association targets from their respective resource maps.
+- service\_endpoints contains Azure service names; private\_endpoint\_network\_policies selects Disabled, Enabled, NetworkSecurityGroupEnabled, or RouteTableEnabled.
+- delegations maps stable delegation aliases to service\_name and optional ARM delegation actions. Delegations apply only to created subnets.
+- Active subnet creation requires an available module-managed VNet. An unmanaged VNet permits existing subnet references and peerings only, never new subnets or property updates.
+- creation\_enabled defaults true and combines with enabled\_resources.subnets for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- virtual\_network\_key selects the actual parent in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.  
+Existing references may omit creation-only fields, including address\_prefixes. They do not import resources or grant property, child-resource, or association ownership.  
+Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    address_prefixes = optional(set(string), [])
+    creation_enabled = optional(bool, true)
+    delegations = optional(map(object({
+      service_name = string
+      actions      = optional(set(string), [])
+    })), {})
+    is_existing_resource              = optional(bool, false)
+    lock_key                          = optional(string, "")
+    name                              = optional(string, "")
+    nat_gateway_key                   = optional(string, "")
+    network_security_group_key        = optional(string, "")
+    private_endpoint_network_policies = optional(string, "Disabled")
+    route_table_key                   = optional(string, "")
+    service_endpoints                 = optional(set(string), [])
+    virtual_network_key               = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_subscriptions"></a> [subscriptions](#input\_subscriptions)
+
+Description: Draft subscription alias-to-GUID catalog. Keys are stable aliases used by resource\_groups[*].subscription\_key. Does not create subscriptions or configure provider aliases.
+
+Type: `map(string)`
+
+Default: `{}`
+
 ### <a name="input_tags"></a> [tags](#input\_tags)
 
-Description: A map of tags to assign to the virtual network.
+Description: Draft module-wide fallback tags for tag-capable workload resources. Not yet applied.
 
 Type: `map(string)`
 
 Default: `null`
 
-### <a name="input_timeouts"></a> [timeouts](#input\_timeouts)
+### <a name="input_virtual_machine_extensions"></a> [virtual\_machine\_extensions](#input\_virtual\_machine\_extensions)
 
-Description: Operation timeouts applied to every AzAPI resource in the module, as duration strings such as `30m`. Defaults to `null` (provider defaults).
-
-- `create` - (Optional) Timeout for create operations.
-- `read` - (Optional) Timeout for read operations.
-- `update` - (Optional) Timeout for update operations.
-- `delete` - (Optional) Timeout for delete operations.
+Description: Draft reusable native Windows AD DS domain-join extension profiles selected by VM/VMSS extension\_keys.  
+active\_directory\_key selects shared domain metadata; join\_user is the nonsecret join-account name. computer\_ou\_path overrides the domain's OU when non-empty.  
+os\_type must be Windows. Linux guest operations use deployment\_scripts, not Custom Script Extension.  
+Windows uses Microsoft.Compute/JsonADDomainExtension; windows.restart defaults true and join\_options defaults 3 (join domain/create account). The protected-settings secret must contain the extension's Password JSON property.  
+protected\_settings\_secret references a Key Vault catalog entry and versioned secret name/version; it contains the appropriate extension protected-settings JSON, not a plaintext input value. The future adapter must use protectedSettingsFromKeyVault without reading the secret into Terraform state.  
+Windows secret permissions must be verified by the eventual owner adapter; these descriptors do not execute guest code or prove domain/secret readiness.  
+Only one domain-join profile may be selected per VM/VMSS. Unmanaged VMs cannot request extensions. Entra login is not AD DS domain joining.
 
 Type:
 
 ```hcl
-object({
-    create = optional(string)
-    read   = optional(string)
-    update = optional(string)
-    delete = optional(string)
-  })
+map(object({
+    active_directory_key = string
+    join_user            = string
+    os_type              = optional(string, "Windows")
+    protected_settings_secret = object({
+      key_vault_key  = string
+      secret_name    = string
+      secret_version = string
+    })
+    computer_ou_path = optional(string, "")
+    windows = optional(object({
+      join_options = optional(number, 3)
+      restart      = optional(bool, true)
+    }), {})
+  }))
 ```
 
-Default: `null`
+Default: `{}`
+
+### <a name="input_virtual_machine_scale_sets"></a> [virtual\_machine\_scale\_sets](#input\_virtual\_machine\_scale\_sets)
+
+Description: Draft module-managed VM scale sets. VMSS is the sole resource-catalog exception: unmanaged references are not supported. orchestration\_mode defaults to Flexible.  
+specification\_key selects virtual\_machine\_specifications, including NIC-owned backend membership.  
+instances is the requested VMSS-managed capacity, default zero. Individually keyed VMs can instead reference a compatible flexible VMSS.  
+managed\_identity\_keys, maintenance\_configuration\_keys, and capacity\_reservation\_group\_key select their resource catalogs.  
+zones selects availability zones. Exact Flexible/Uniform composition and capacity constraints await implementation.
+- creation\_enabled defaults true and combines with enabled\_resources.virtual\_machine\_scale\_sets for creation.
+- is\_existing\_resource must remain false. It is retained only to reject legacy BYOR configurations explicitly, rather than silently discarding that attribute and creating a VMSS.
+- resource\_group\_key selects the deployment scope, including an existing resource group; name may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Disabled entries may omit identity fields and are unavailable to dependants. Disabling a managed entry can plan its destruction; it does not relinquish management safely.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.  
+data\_disk\_set\_keys selects per-instance data\_disk\_sets. logical\_volume\_keys selects OS-specific logical\_volumes (and their disk sets); do not select a set both directly and through a volume or reuse LUNs/guest targets.  
+extension\_keys selects a native Windows AD-join profile. deployment\_script\_keys selects deployment\_scripts for explicitly orchestrated operations on current instances, not automatic future scale-out enrollment.  
+Profiles must match the specification OS; at most one AD-join writer may be selected across both mechanisms. Credentials remain Key Vault references. Custom Script Extension is not used.  
+Disk sets are templates, not shared writable volumes. Guest disk initialization defaults off and must never format existing disks.
+
+Type:
+
+```hcl
+map(object({
+    deployment_script_keys         = optional(set(string), [])
+    capacity_reservation_group_key = optional(string, "")
+    creation_enabled               = optional(bool, true)
+    data_disk_set_keys             = optional(set(string), [])
+    extension_keys                 = optional(set(string), [])
+    logical_volume_keys            = optional(set(string), [])
+    instances                      = optional(number, 0)
+    is_existing_resource           = optional(bool, false)
+    location                       = optional(string, "")
+    maintenance_configuration_keys = optional(set(string), [])
+    managed_identity_keys          = optional(set(string), [])
+    lock_key                       = optional(string, "")
+    name                           = optional(string, "")
+    orchestration_mode             = optional(string, "Flexible")
+    resource_group_key             = optional(string, "")
+    specification_key              = optional(string, "")
+    tags                           = optional(map(string))
+    zones                          = optional(set(string), [])
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_virtual_machine_specifications"></a> [virtual\_machine\_specifications](#input\_virtual\_machine\_specifications)
+
+Description: Draft reusable VM/VMSS specifications, keyed by stable aliases. These are configuration profiles, not Azure resources.
+- admin\_username, os\_type (Linux/Windows), and ssh\_public\_keys describe authentication metadata; never place passwords or private keys here.  
+  Secure password delivery for Windows/password-based scenarios is not included in this draft.
+- image\_reference supplies publisher, offer, sku, and version; vm\_size selects compute size.
+- os\_disk defaults to Premium\_ZRS and ReadWrite caching, with optional positive integer disk\_size\_gb. Explicit LRS override is required where ZRS is unsupported; disk ZRS does not automatically fail over the VM.
+- os\_disk.public\_network\_access defaults Disabled; network\_access\_policy defaults DenyAll. AllowPrivate requires an existing disk\_access\_resource\_id; AllowAll requires explicit public access Enabled. These control VHD import/export, not attached-disk I/O.
+- The disk owner must implement import/export restrictions through a verified managed-disk interface; these properties are not inline VM/VMSS managedDisk fields. Regional/VM-size support remains a deployment prerequisite.
+- network\_interfaces is keyed by NIC alias with primary and accelerated\_networking\_enabled flags.  
+  ip\_configurations is keyed by IP-config alias, with primary, subnet\_key, and optional private\_ip\_address.  
+  application\_security\_group\_keys selects ASGs.  
+  load\_balancer\_backend\_pools and application\_gateway\_backend\_pools contain resource/pool-key pairs.  
+  Membership belongs to that specific NIC IP configuration through the VM/VMSS owner's supported AVM interface.  
+  Referencing a BYOR VM does not authorize mutation of its NICs; VMSS is managed-only.
+
+Type:
+
+```hcl
+map(object({
+    admin_username = string
+    image_reference = object({
+      offer     = string
+      publisher = string
+      sku       = string
+      version   = optional(string, "latest")
+    })
+    network_interfaces = map(object({
+      ip_configurations = map(object({
+        application_gateway_backend_pools = optional(map(object({
+          application_gateway_key = string
+          backend_pool_key        = string
+        })), {})
+        application_security_group_keys = optional(set(string), [])
+        load_balancer_backend_pools = optional(map(object({
+          backend_pool_key  = string
+          load_balancer_key = string
+        })), {})
+        primary            = optional(bool, false)
+        private_ip_address = optional(string, "")
+        subnet_key         = string
+      }))
+      accelerated_networking_enabled = optional(bool, false)
+      primary                        = optional(bool, false)
+    }))
+    os_disk = object({
+      caching                 = optional(string, "ReadWrite")
+      disk_access_resource_id = optional(string, "")
+      disk_size_gb            = optional(number)
+      network_access_policy   = optional(string, "DenyAll")
+      public_network_access   = optional(string, "Disabled")
+      storage_account_type    = optional(string, "Premium_ZRS")
+    })
+    os_type         = string
+    vm_size         = string
+    ssh_public_keys = optional(set(string), [])
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_virtual_machines"></a> [virtual\_machines](#input\_virtual\_machines)
+
+Description: Draft individual VMs. Common resource fields apply; specification\_key selects virtual\_machine\_specifications.  
+vm\_size optionally overrides the specification. zone selects a single availability zone.  
+managed\_identity\_keys, maintenance\_configuration\_keys, and capacity\_reservation\_group\_key select their resource catalogs.  
+virtual\_machine\_scale\_set\_key optionally places the VM in a compatible flexible-orchestration VMSS.  
+Map keys, not VM names, are relational identity. Existing VMs are reference-only and do not enroll NICs or associations.  
+role\_assignments grants access on the VM through its owning AVM module. Each role alias supplies role\_definition\_id\_or\_name and nested entities; each entity selects exactly one existing security\_group\_object\_id (GUID) or available managed\_identity\_key. Existing VM references cannot request assignments.
+- creation\_enabled defaults true and combines with enabled\_resources.virtual\_machines for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, NIC, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.  
+data\_disk\_set\_keys selects per-instance data\_disk\_sets. logical\_volume\_keys selects OS-specific logical\_volumes (and their disk sets); do not select a set both directly and through a volume or reuse LUNs/guest targets.  
+extension\_keys selects a native Windows AD-join profile. deployment\_script\_keys selects deployment\_scripts for explicitly orchestrated guest work, including Linux AD joining; Custom Script Extension is not used.  
+The selected profiles must match the specification OS; at most one AD-join writer may be selected across both mechanisms. Credentials remain Key Vault references.  
+Disk sets are templates, not shared writable volumes. Guest disk initialization defaults off and must never format existing disks.
+
+Type:
+
+```hcl
+map(object({
+    deployment_script_keys         = optional(set(string), [])
+    capacity_reservation_group_key = optional(string, "")
+    creation_enabled               = optional(bool, true)
+    data_disk_set_keys             = optional(set(string), [])
+    extension_keys                 = optional(set(string), [])
+    logical_volume_keys            = optional(set(string), [])
+    is_existing_resource           = optional(bool, false)
+    location                       = optional(string, "")
+    maintenance_configuration_keys = optional(set(string), [])
+    managed_identity_keys          = optional(set(string), [])
+    lock_key                       = optional(string, "")
+    name                           = optional(string, "")
+    resource_group_key             = optional(string, "")
+    role_assignments = optional(map(object({
+      role_definition_id_or_name = string
+      entities = map(object({
+        security_group_object_id = optional(string, "")
+        managed_identity_key     = optional(string, "")
+      }))
+    })), {})
+    specification_key             = optional(string, "")
+    tags                          = optional(map(string))
+    virtual_machine_scale_set_key = optional(string, "")
+    vm_size                       = optional(string, "")
+    zone                          = optional(string, "")
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_virtual_network_peerings"></a> [virtual\_network\_peerings](#input\_virtual\_network\_peerings)
+
+Description: Draft key-based VNet peering pairs. creation\_enabled combines with enabled\_resources.virtual\_network\_peerings, independently of whether either VNet is managed here.  
+local\_virtual\_network\_key and remote\_virtual\_network\_key select distinct available VNets. Creating peerings is the sole exception permitting children on an unmanaged resource parent; it does not authorize VNet/subnet property writes.  
+create\_reverse\_peering defaults true. Each direction has independent local\_settings/remote\_settings; the reverse direction swaps local/remote subnet selections. When false, remote direction creation/settings are not applied, and connectivity needs a separately owned reciprocal link.  
+local\_name/remote\_name override names; otherwise derive directional names from the pair key. One enabled pair definition per VNet pair prevents competing full-VNet/subnet peering writers.  
+peer\_complete\_virtual\_networks defaults true and requires empty subnet-key sets. False selects subnet peering with non-empty local\_subnet\_keys and remote\_subnet\_keys belonging to the respective VNets (at most 200 per side). only\_ipv6 restricts the peering to IPv6.  
+Subnet peering uses VNet peering ARM resources, not independent subnet resources. It requires subscription allowlisting and supported VM generations; Azure routing/overlap/aggregate-subnet limits require deployment-time verification. Changing peering mode requires replacement.  
+Settings default to allowing VNet access only; forwarded traffic, gateway transit, and remote-gateway use are explicit opt-ins. Existing peering links require an explicit state/import handoff, not automatic adoption.
+
+Type:
+
+```hcl
+map(object({
+    local_virtual_network_key      = string
+    remote_virtual_network_key     = string
+    creation_enabled               = optional(bool, true)
+    create_reverse_peering         = optional(bool, true)
+    local_name                     = optional(string, "")
+    remote_name                    = optional(string, "")
+    peer_complete_virtual_networks = optional(bool, true)
+    only_ipv6                      = optional(bool, false)
+    local_subnet_keys              = optional(set(string), [])
+    remote_subnet_keys             = optional(set(string), [])
+    local_settings = optional(object({
+      allow_virtual_network_access = optional(bool, true)
+      allow_forwarded_traffic      = optional(bool, false)
+      allow_gateway_transit        = optional(bool, false)
+      use_remote_gateways          = optional(bool, false)
+    }), {})
+    remote_settings = optional(object({
+      allow_virtual_network_access = optional(bool, true)
+      allow_forwarded_traffic      = optional(bool, false)
+      allow_gateway_transit        = optional(bool, false)
+      use_remote_gateways          = optional(bool, false)
+    }), {})
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_virtual_networks"></a> [virtual\_networks](#input\_virtual\_networks)
+
+Description: Draft virtual networks, keyed by stable aliases. Subnets select these aliases through virtual\_network\_key.
+- resource\_group\_key selects the parent from resource\_groups; location falls back to the root location.
+- Select either explicit address\_space CIDRs or ipam\_pool\_prefix\_allocations, not both. dns\_servers contains custom resolver IP addresses.
+- IPAM allocations select existing Microsoft.Network/networkManagers/ipamPools by pool\_resource\_id and a positive integer number\_of\_ip\_addresses. The future ARM adapter serializes that number as a string; Azure allocates the CIDRs. No Network Manager or pool is created.
+- ddos\_protection\_plan\_key selects a created or existing ddos\_protection\_plans entry; ddos\_protection\_plan\_resource\_id is an alternative direct reference. They are mutually exclusive.
+- name overrides naming\_conventions; tags replaces root tags when supplied.
+- creation\_enabled defaults true and combines with enabled\_resources.virtual\_networks for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.  
+Existing references may omit address\_space, dns\_servers, location, and tags; these apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    address_space                    = optional(set(string), [])
+    creation_enabled                 = optional(bool, true)
+    ddos_protection_plan_key         = optional(string, "")
+    ddos_protection_plan_resource_id = optional(string, "")
+    dns_servers                      = optional(set(string), [])
+    is_existing_resource             = optional(bool, false)
+    ipam_pool_prefix_allocations = optional(map(object({
+      pool_resource_id       = string
+      number_of_ip_addresses = number
+    })), {})
+    location           = optional(string, "")
+    lock_key           = optional(string, "")
+    name               = optional(string, "")
+    resource_group_key = optional(string, "")
+    tags               = optional(map(string))
+  }))
+```
+
+Default: `{}`
+
+### <a name="input_web_application_firewall_policies"></a> [web\_application\_firewall\_policies](#input\_web\_application\_firewall\_policies)
+
+Description: Draft Application Gateway WAF policies, selected by gateway-wide or hosted-site waf\_policy\_key.  
+Common resource fields apply. mode selects Detection or Prevention (default).  
+managed\_rule\_sets maps aliases to rule-set type and version.  
+Custom rules, exclusions, overrides, and exact upstream per-listener support are deferred; this is not a complete WAF interface.
+- creation\_enabled defaults true and combines with enabled\_resources.web\_application\_firewall\_policies for creation.
+- is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
+- resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
+- location falls back to the root location; tags replaces root tags when supplied. These settings apply only to creation.  
+Existing references do not import resources or grant property, child-resource, or association ownership. Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
+Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
+lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
+
+Type:
+
+```hcl
+map(object({
+    creation_enabled     = optional(bool, true)
+    is_existing_resource = optional(bool, false)
+    location             = optional(string, "")
+    managed_rule_sets = optional(map(object({
+      type    = string
+      version = string
+    })), {})
+    mode               = optional(string, "Prevention")
+    lock_key           = optional(string, "")
+    name               = optional(string, "")
+    resource_group_key = optional(string, "")
+    tags               = optional(map(string))
+  }))
+```
+
+Default: `{}`
 
 ## Outputs
 
-The following outputs are exported:
-
-### <a name="output_name"></a> [name](#output\_name)
-
-Description: The name of the virtual network.
-
-### <a name="output_resource_id"></a> [resource\_id](#output\_resource\_id)
-
-Description: The resource ID of the virtual network.
+No outputs.
 
 ## Modules
 
