@@ -18,11 +18,11 @@ variable "virtual_networks" {
   }))
   default     = {}
   description = <<DESCRIPTION
-Draft virtual networks, keyed by stable aliases. Subnets select these aliases through virtual_network_key.
+Virtual networks composed through Azure/avm-res-network-virtualnetwork/azurerm 0.23.0, keyed by stable aliases. Subnets select these aliases through virtual_network_key.
 - resource_group_key selects the parent from resource_groups; location falls back to the root location.
 - Select either explicit address_space CIDRs or ipam_pool_prefix_allocations, not both. dns_servers contains custom resolver IP addresses.
-- IPAM allocations select existing Microsoft.Network/networkManagers/ipamPools by pool_resource_id and a positive integer number_of_ip_addresses. The future ARM adapter serializes that number as a string; Azure allocates the CIDRs. No Network Manager or pool is created.
-- ddos_protection_plan_key selects a created or existing ddos_protection_plans entry; ddos_protection_plan_resource_id is an alternative direct reference. They are mutually exclusive.
+- IPAM allocations select existing Microsoft.Network/networkManagers/ipamPools by pool_resource_id and a positive integer number_of_ip_addresses. The adapter serializes that number as a string; Azure allocates the CIDRs. No Network Manager or pool is created.
+- ddos_protection_plan_key currently selects an existing ddos_protection_plans entry; ddos_protection_plan_resource_id is an alternative direct reference. They are mutually exclusive. Managed DDoS plan attachment fails explicitly until its owner is wired.
 - name overrides naming_conventions; tags replaces root tags when supplied.
 - creation_enabled defaults true and combines with enabled_resources.virtual_networks for creation.
 - is_existing_resource defaults false; true requires creation_enabled=false and identifies an unmanaged reference regardless of the family gate.
@@ -33,6 +33,17 @@ Switching a managed entry to existing or disabled can plan its destruction; reli
 lock_key optionally selects resource_locks; enabled locks require this resource to be managed here.
 DESCRIPTION
   nullable    = false
+
+  validation {
+    condition = alltrue([
+      for value in var.virtual_networks : value == null ? true :
+      !value.is_existing_resource && (!value.creation_enabled || !lookup(var.enabled_resources, "virtual_networks", false)) ? true :
+      lookup(var.resource_groups, value.resource_group_key, null) == null ? true :
+      var.resource_groups[value.resource_group_key].is_existing_resource ||
+      (var.resource_groups[value.resource_group_key].creation_enabled && lookup(var.enabled_resources, "resource_groups", false))
+    ])
+    error_message = "Active virtual networks require an available managed or existing resource-group parent, not a disabled resource group."
+  }
 
   validation {
     condition = alltrue([

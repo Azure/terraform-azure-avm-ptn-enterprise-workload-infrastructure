@@ -4,8 +4,11 @@ mock_provider "azapi" {
   }
 }
 
+mock_provider "random" {}
+
 variables {
   enable_telemetry = false
+  location         = "eastus2"
   subscriptions    = { shared = "00000000-0000-0000-0000-000000000001" }
   resource_groups = {
     shared = { creation_enabled = false, is_existing_resource = true, name = "shared", subscription_key = "shared" }

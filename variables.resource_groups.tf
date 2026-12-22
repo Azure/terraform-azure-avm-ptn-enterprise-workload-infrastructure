@@ -10,7 +10,7 @@ variable "resource_groups" {
   }))
   default     = {}
   description = <<DESCRIPTION
-Draft resource groups, keyed by stable aliases. Not yet provisioned by this module.
+Resource groups, keyed by stable aliases, provisioned through a temporary local AzAPI submodule with explicit subscription parent_id until the resource-group AVM supports this scope interface.
 - is_existing_resource identifies a reference to a resource group not managed by this module; defaults to false.
 - creation_enabled controls per-entry creation eligibility; defaults to true. The resource_groups family gate must also permit creation.
 - is_existing_resource=false and creation_enabled=true selects creation when the family gate permits it.

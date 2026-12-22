@@ -6,8 +6,11 @@ mock_provider "azapi" {
   }
 }
 
+mock_provider "random" {}
+
 variables {
   enable_telemetry  = false
+  location          = "eastus2"
   enabled_resources = {}
 }
 

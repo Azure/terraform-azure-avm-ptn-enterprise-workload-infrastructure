@@ -2,20 +2,111 @@
 
 Enterprise Workload Infrastructure is an Azure Verified Pattern Module that composes infrastructure for complex, multi-tier enterprise workloads.
 
-## Interface draft status
+## Implementation status
 
-The workload inputs in `variables.<resource_type>.tf`, with shared naming and
-creation controls in `variables.tf`, are an **initial, unwired
-interface draft**. Supplying them does not create workload resources, resolve references,
-render names, assign backend members, or manage DNS. They are subject to change.
-`virtual_networks` is the VNet input; there is no standalone VNet deployment or
-deployable workload example yet. AVM telemetry is separate: supply `location`
-for its deployment or set `enable_telemetry = false` to opt out.
+The foundation slice provisions **resource groups, virtual networks, and owned
+subnets**, with optional descriptor-selected locks. Other workload catalogs remain
+interface drafts: supplying those inputs does not create their resources, assign
+backend members, or manage DNS. All draft interfaces and resolution outputs remain
+subject to change. There is no deployable workload example yet.
+
+Virtual networks and their subnets use the pinned
+`Azure/avm-res-network-virtualnetwork/azurerm` module at `0.23.0`. Its legacy
+Registry suffix does not imply AzureRM use: this implementation uses AzAPI.
+Its interface utility also introduces a transitive `random` provider dependency.
+Resource groups temporarily use the local `modules/resource_group` AzAPI helper
+because the published resource-group AVM at `0.5.0` derives its subscription from
+the provider instead of accepting an explicit `parent_id`. The helper preserves
+subscription-alias selection. Replacing it with the patched AVM will require
+reviewed state migration; changing the module source alone is not an upgrade path.
+
+Terraform 1.11 or later is required. Each managed resource group and VNet needs
+an entry-specific `location` or the root fallback. AVM telemetry is separate:
+supply its root `location` or set `enable_telemetry = false` to opt out.
+Real-Azure deployment, idempotency, and lock lifecycle behavior have not been
+verified; mocked tests do not establish that evidence.
+
+### Foundation resolution outputs
+
+The first resolution slice covers `subscriptions` -> `resource_groups` ->
+`virtual_networks` -> `subnets`. Four temporary `resolved_*` outputs expose
+scope resolution and managed module results:
+
+| Output | Resolved information |
+| --- | --- |
+| `resolved_subscriptions` | Alias to normalized subscription GUID and calculated subscription scope. No subscriptions are created or queried. |
+| `resolved_resource_groups` | Ownership/creation eligibility, rendered name, location and tags, subscription selection, actual managed ID or constructed existing-reference ID, and calculated preview IDs. |
+| `resolved_virtual_networks` | The same metadata plus its selected RG, inherited subscription ancestry, and parent ID taken from the managed RG output when applicable. |
+| `resolved_subnets` | Ownership/creation eligibility, selected VNet, inherited ancestry, actual managed subnet ID, resolved parent ID, and calculated preview IDs. |
+
+Maps retain the original input keys. Resource records expose `mode` (`managed`,
+`existing`, or `disabled`), `create` (effective creation eligibility), and
+`available` (eligible as a dependency in this draft, **not an Azure existence
+check**). Disabled entries have neither `resource_id` nor `planned_resource_id`;
+they may omit identity fields. Active children cannot resolve through disabled
+parents. Existing entries have no owner module instances and trigger no writes;
+creating subnets under unmanaged VNets is prohibited.
+
+Existing subnets referenced by rules selected on active managed NSGs are read
+through AzAPI. Reads are deduplicated by subnet catalog key and use input-derived
+subscription/RG/VNet/subnet identity, not managed resource outputs or broad
+`depends_on` edges. Their scopes and subnets must already exist and the caller
+needs read permission. Azure's `addressPrefix` and `addressPrefixes` are combined
+into sorted, unique `address_prefixes`; empty or invalid results fail rather than
+matching all addresses. Managed subnets use configured CIDRs without a read,
+avoiding a dependency cycle with their NSG association. Unreferenced existing
+subnets, unused rules, and disabled NSGs trigger no reads. Lookup identities,
+selection keys, and managed CIDRs must be plan-known for plan-time resolution.
+NSG creation and rule attachment remain unwired.
+
+Names use explicit overrides first, otherwise literal family-template/context
+substitution. Active entries reject unresolved tokens, unmatched braces, empty
+names, and unconstructible identities. Existing references keep their explicit
+names and return null location/tags rather than proposing writes. Managed RGs
+and VNets inherit location/tags from the root, not from their parent resource;
+entry tags replace the root map, including `{}`. Missing root location/tags
+remain null and are not invented. Complete Azure name validation and collision
+detection are still deferred.
+
+Local definitions live in `locals.<resource_type>.tf`, matching the corresponding
+`variables.<resource_type>.tf`; `locals.tf` is reserved for shared values.
+Locals separate per-family `normalized_*` inputs from `resolved_*` scope
+relationships. Internal `*_to_create` maps select managed entries from the
+input-only normalized maps: their keys do not depend on planned IDs or a global
+all-resource aggregate. Input keys and ownership/creation gates must be
+plan-known. Parent resolution carries selected scope metadata,
+not whole nested parent objects. Parallel subscription/RG/VNet branches are not
+connected by artificial `depends_on` edges.
+
+All `planned_*_id` fields are calculated strings. They neither create Terraform
+resource dependencies nor prove Azure existence. Managed `resource_id` and
+`parent_id` fields use owner module outputs, creating implicit dependencies
+without serializing unrelated branches. Existing IDs are constructed from their
+resolved parent scope. These temporary outputs are not a stable production
+resource-output contract.
+
+VNet composition forwards static/IPAM addressing, custom DNS, and direct or
+existing-catalog DDoS plan references. Subnet composition forwards prefixes,
+delegation service names, service endpoints, private-endpoint policy mode, and
+existing-catalog NSG, route-table, and NAT gateway associations. Managed DDoS,
+NSG, route-table, and NAT owners are not wired; selecting them for an implemented
+attachment fails explicitly. Explicit delegation actions also fail because the
+pinned VNet module cannot consume them. Peerings and other resource families
+remain unwired.
+
+Resource-group and subnet locks use a separate internal AzAPI helper. Group
+locks consume their selected VNet/subnet IDs and subnet-lock outputs so primary
+RG creation does not wait on its descendants. VNet locks use the owning AVM's
+interface. Explicit subnet locks below a ReadOnly VNet lock are rejected because
+the upstream owner cannot order those external child-lock writes. Locks may
+block later changes or deletion: disable/remove applicable locks in a separate
+apply before changing protected resources. Unlock/relock workflows and Azure
+eventual consistency still require real-Azure verification.
 
 ### Resource relationship diagrams
 
-These diagrams visualize the **intended composition of the draft inputs**, not
-resources currently provisioned by this module or a runnable Terraform dependency
+These diagrams visualize the **full intended composition of the inputs**, not
+the currently implemented foundation alone or a runnable Terraform dependency
 graph. Relationships are optional unless the selected scenario requires them.
 Nodes represent families of instances, not one shared resource.
 

@@ -1,7 +1,9 @@
 mock_provider "azapi" {}
+mock_provider "random" {}
 
 variables {
   enable_telemetry = false
+  location         = "eastus2"
   subscriptions    = { shared = "00000000-0000-0000-0000-000000000001" }
   resource_groups = {
     shared = { creation_enabled = false, is_existing_resource = true, name = "shared", subscription_key = "shared" }
@@ -57,7 +59,7 @@ run "rejects_invalid_lock_kind" {
   expect_failures = [var.resource_locks]
 }
 
-run "accepts_managed_and_existing_ddos_plan_references" {
+run "rejects_managed_ddos_attachment_until_its_owner_is_wired" {
   command = plan
   variables {
     ddos_protection_plans = {
@@ -71,6 +73,7 @@ run "accepts_managed_and_existing_ddos_plan_references" {
       protected = { resource_group_key = "shared", ddos_protection_mode = "Enabled", ddos_protection_plan_key = "existing" }
     }
   }
+  expect_failures = [output.resolved_virtual_networks]
 }
 
 run "rejects_unavailable_ddos_plan" {

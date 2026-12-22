@@ -18,21 +18,32 @@ variable "subnets" {
   }))
   default     = {}
   description = <<DESCRIPTION
-Draft subnets. virtual_network_key selects the actual parent from virtual_networks, not a resource group.
+Subnets composed through their owning VNet AVM. virtual_network_key selects the actual parent from virtual_networks, not a resource group.
 - address_prefixes contains subnet CIDRs; name overrides the family template.
-- network_security_group_key, route_table_key, and nat_gateway_key select optional association targets from their respective resource maps.
+- network_security_group_key, route_table_key, and nat_gateway_key currently select existing association targets from their respective resource maps. Managed targets fail explicitly until their owners are wired.
 - service_endpoints contains Azure service names; private_endpoint_network_policies selects Disabled, Enabled, NetworkSecurityGroupEnabled, or RouteTableEnabled.
-- delegations maps stable delegation aliases to service_name and optional ARM delegation actions. Delegations apply only to created subnets.
+- delegations maps stable delegation aliases to service_name. The draft actions field must currently remain empty because the pinned VNet AVM cannot forward it; non-empty actions fail explicitly for created subnets.
 - Active subnet creation requires an available module-managed VNet. An unmanaged VNet permits existing subnet references and peerings only, never new subnets or property updates.
 - creation_enabled defaults true and combines with enabled_resources.subnets for creation.
 - is_existing_resource defaults false; true requires creation_enabled=false and identifies an unmanaged reference regardless of the family gate.
 - virtual_network_key selects the actual parent in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
-Existing references may omit creation-only fields, including address_prefixes. They do not import resources or grant property, child-resource, or association ownership.
+Existing references may omit creation-only fields, including address_prefixes. When selected by an active NSG rule, their address_prefixes are read from Azure, not taken from this input; addressPrefix and addressPrefixes are normalized into one collection. Unreferenced existing subnets are not read.
+Existing references do not import resources or grant property, child-resource, or association ownership.
 Disabled non-existing entries may omit identity fields and are unavailable to dependants.
 Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.
 lock_key optionally selects resource_locks; enabled locks require this resource to be managed here.
 DESCRIPTION
   nullable    = false
+
+  validation {
+    condition = alltrue([
+      for value in var.subnets : value == null ? true :
+      value.is_existing_resource || !value.creation_enabled || !lookup(var.enabled_resources, "subnets", false) ? true :
+      !try(var.resource_locks[value.lock_key].enabled, false) ? true :
+      !try(var.resource_locks[var.virtual_networks[value.virtual_network_key].lock_key].enabled && var.resource_locks[var.virtual_networks[value.virtual_network_key].lock_key].kind == "ReadOnly", false)
+    ])
+    error_message = "An explicit subnet lock cannot be combined with its VNet's ReadOnly lock: the pinned owner can lock the VNet before the external child lock is created. Rely on the inherited ReadOnly lock instead."
+  }
 
   validation {
     condition = alltrue([

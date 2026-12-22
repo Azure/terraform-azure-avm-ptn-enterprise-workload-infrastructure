@@ -90,7 +90,8 @@ Draft reusable AzRI-style traffic rules, keyed by aliases referenced in each NSG
 - Each endpoint selects at most one address source: address_space selects network_address_spaces; network.name selects a virtual_networks key; subnet.network_name and subnet.subnet_name select the parent VNet key and the subnet key.
 - vm_set.name uses the legacy selector spelling and refers to the application_security_groups key for a server group, not a VMSS name or ARM ID. The servers join that group through their NIC IP configuration's application_security_group_keys.
 - protocol defaults to "*". Rule-level port_names selects destination port aliases; from.port_names selects source port aliases. Omitted port lists match any port; an endpoint with no address selector matches any address.
-The catalog validates input relationships only. Rule expansion, selector availability, and Azure provisioning are not wired.
+Subnet selectors used by active managed NSGs resolve address_prefixes from configured CIDRs for managed subnets and an AzAPI read for existing subnets. Existing reads normalize Azure addressPrefix/addressPrefixes and require read permission and a subnet that already exists at the input-derived scope. Unused rules and disabled NSGs trigger no reads.
+Active subnet selectors must select an available subnet and its actual parent VNet key. Other selector expansion and NSG/rule provisioning remain unwired.
 DESCRIPTION
   nullable    = false
 

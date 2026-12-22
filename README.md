@@ -4,20 +4,111 @@
 
 Enterprise Workload Infrastructure is an Azure Verified Pattern Module that composes infrastructure for complex, multi-tier enterprise workloads.
 
-## Interface draft status
+## Implementation status
 
-The workload inputs in `variables.<resource_type>.tf`, with shared naming and
-creation controls in `variables.tf`, are an **initial, unwired
-interface draft**. Supplying them does not create workload resources, resolve references,
-render names, assign backend members, or manage DNS. They are subject to change.
-`virtual_networks` is the VNet input; there is no standalone VNet deployment or
-deployable workload example yet. AVM telemetry is separate: supply `location`
-for its deployment or set `enable_telemetry = false` to opt out.
+The foundation slice provisions **resource groups, virtual networks, and owned
+subnets**, with optional descriptor-selected locks. Other workload catalogs remain
+interface drafts: supplying those inputs does not create their resources, assign
+backend members, or manage DNS. All draft interfaces and resolution outputs remain
+subject to change. There is no deployable workload example yet.
+
+Virtual networks and their subnets use the pinned
+`Azure/avm-res-network-virtualnetwork/azurerm` module at `0.23.0`. Its legacy
+Registry suffix does not imply AzureRM use: this implementation uses AzAPI.
+Its interface utility also introduces a transitive `random` provider dependency.
+Resource groups temporarily use the local `modules/resource_group` AzAPI helper
+because the published resource-group AVM at `0.5.0` derives its subscription from
+the provider instead of accepting an explicit `parent_id`. The helper preserves
+subscription-alias selection. Replacing it with the patched AVM will require
+reviewed state migration; changing the module source alone is not an upgrade path.
+
+Terraform 1.11 or later is required. Each managed resource group and VNet needs
+an entry-specific `location` or the root fallback. AVM telemetry is separate:
+supply its root `location` or set `enable_telemetry = false` to opt out.
+Real-Azure deployment, idempotency, and lock lifecycle behavior have not been
+verified; mocked tests do not establish that evidence.
+
+### Foundation resolution outputs
+
+The first resolution slice covers `subscriptions` -> `resource_groups` ->
+`virtual_networks` -> `subnets`. Four temporary `resolved_*` outputs expose
+scope resolution and managed module results:
+
+| Output | Resolved information |
+| --- | --- |
+| `resolved_subscriptions` | Alias to normalized subscription GUID and calculated subscription scope. No subscriptions are created or queried. |
+| `resolved_resource_groups` | Ownership/creation eligibility, rendered name, location and tags, subscription selection, actual managed ID or constructed existing-reference ID, and calculated preview IDs. |
+| `resolved_virtual_networks` | The same metadata plus its selected RG, inherited subscription ancestry, and parent ID taken from the managed RG output when applicable. |
+| `resolved_subnets` | Ownership/creation eligibility, selected VNet, inherited ancestry, actual managed subnet ID, resolved parent ID, and calculated preview IDs. |
+
+Maps retain the original input keys. Resource records expose `mode` (`managed`,
+`existing`, or `disabled`), `create` (effective creation eligibility), and
+`available` (eligible as a dependency in this draft, **not an Azure existence
+check**). Disabled entries have neither `resource_id` nor `planned_resource_id`;
+they may omit identity fields. Active children cannot resolve through disabled
+parents. Existing entries have no owner module instances and trigger no writes;
+creating subnets under unmanaged VNets is prohibited.
+
+Existing subnets referenced by rules selected on active managed NSGs are read
+through AzAPI. Reads are deduplicated by subnet catalog key and use input-derived
+subscription/RG/VNet/subnet identity, not managed resource outputs or broad
+`depends_on` edges. Their scopes and subnets must already exist and the caller
+needs read permission. Azure's `addressPrefix` and `addressPrefixes` are combined
+into sorted, unique `address_prefixes`; empty or invalid results fail rather than
+matching all addresses. Managed subnets use configured CIDRs without a read,
+avoiding a dependency cycle with their NSG association. Unreferenced existing
+subnets, unused rules, and disabled NSGs trigger no reads. Lookup identities,
+selection keys, and managed CIDRs must be plan-known for plan-time resolution.
+NSG creation and rule attachment remain unwired.
+
+Names use explicit overrides first, otherwise literal family-template/context
+substitution. Active entries reject unresolved tokens, unmatched braces, empty
+names, and unconstructible identities. Existing references keep their explicit
+names and return null location/tags rather than proposing writes. Managed RGs
+and VNets inherit location/tags from the root, not from their parent resource;
+entry tags replace the root map, including `{}`. Missing root location/tags
+remain null and are not invented. Complete Azure name validation and collision
+detection are still deferred.
+
+Local definitions live in `locals.<resource_type>.tf`, matching the corresponding
+`variables.<resource_type>.tf`; `locals.tf` is reserved for shared values.
+Locals separate per-family `normalized_*` inputs from `resolved_*` scope
+relationships. Internal `*_to_create` maps select managed entries from the
+input-only normalized maps: their keys do not depend on planned IDs or a global
+all-resource aggregate. Input keys and ownership/creation gates must be
+plan-known. Parent resolution carries selected scope metadata,
+not whole nested parent objects. Parallel subscription/RG/VNet branches are not
+connected by artificial `depends_on` edges.
+
+All `planned_*_id` fields are calculated strings. They neither create Terraform
+resource dependencies nor prove Azure existence. Managed `resource_id` and
+`parent_id` fields use owner module outputs, creating implicit dependencies
+without serializing unrelated branches. Existing IDs are constructed from their
+resolved parent scope. These temporary outputs are not a stable production
+resource-output contract.
+
+VNet composition forwards static/IPAM addressing, custom DNS, and direct or
+existing-catalog DDoS plan references. Subnet composition forwards prefixes,
+delegation service names, service endpoints, private-endpoint policy mode, and
+existing-catalog NSG, route-table, and NAT gateway associations. Managed DDoS,
+NSG, route-table, and NAT owners are not wired; selecting them for an implemented
+attachment fails explicitly. Explicit delegation actions also fail because the
+pinned VNet module cannot consume them. Peerings and other resource families
+remain unwired.
+
+Resource-group and subnet locks use a separate internal AzAPI helper. Group
+locks consume their selected VNet/subnet IDs and subnet-lock outputs so primary
+RG creation does not wait on its descendants. VNet locks use the owning AVM's
+interface. Explicit subnet locks below a ReadOnly VNet lock are rejected because
+the upstream owner cannot order those external child-lock writes. Locks may
+block later changes or deletion: disable/remove applicable locks in a separate
+apply before changing protected resources. Unlock/relock workflows and Azure
+eventual consistency still require real-Azure verification.
 
 ### Resource relationship diagrams
 
-These diagrams visualize the **intended composition of the draft inputs**, not
-resources currently provisioned by this module or a runnable Terraform dependency
+These diagrams visualize the **full intended composition of the inputs**, not
+the currently implemented foundation alone or a runnable Terraform dependency
 graph. Relationships are optional unless the selected scenario requires them.
 Nodes represent families of instances, not one shared resource.
 
@@ -559,7 +650,7 @@ private keys, or certificate contents belong in these catalogs.
 
 The following requirements are needed by this module:
 
-- <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) (>= 1.9, < 2.0)
+- <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) (>= 1.11, < 2.0)
 
 - <a name="requirement_azapi"></a> [azapi](#requirement\_azapi) (~> 2.12)
 
@@ -570,6 +661,7 @@ The following resources are used by this module:
 - [azapi_resource.telemetry](https://registry.terraform.io/providers/Azure/azapi/latest/docs/resources/resource) (resource)
 - [terraform_data.telemetry](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) (resource)
 - [azapi_client_config.telemetry](https://registry.terraform.io/providers/Azure/azapi/latest/docs/data-sources/client_config) (data source)
+- [azapi_resource.existing_subnets](https://registry.terraform.io/providers/Azure/azapi/latest/docs/data-sources/resource) (data source)
 
 <!-- markdownlint-disable MD013 -->
 ## Required Inputs
@@ -880,7 +972,7 @@ Each entry also has creation\_enabled (default true); both switches must permit 
 Azure resource catalogs use is\_existing\_resource=true with creation\_enabled=false for unmanaged references, independent of the family gate. VMSS is managed-only; peerings and service children have no unmanaged-reference mode.  
 The private\_endpoints catalog contains reusable configuration presets; its family gate controls nested endpoints on services. Storage child-family gates combine with the owning storage\_accounts gate.  
 Existing references require an explicit name and a valid parent key; is\_existing\_resource=true with creation\_enabled=true is invalid.  
-Disabling a managed resource in the future implementation can destroy it; this is not a pause-management feature.
+Disabling a managed resource can destroy it; this is not a pause-management feature.
 
 Type: `map(bool)`
 
@@ -941,6 +1033,40 @@ map(object({
     unhealthy_threshold = optional(number, 3)
     status_codes        = optional(set(string), ["200-399"])
   }))
+```
+
+Default: `{}`
+
+### <a name="input_ignore_body_changes"></a> [ignore\_body\_changes](#input\_ignore\_body\_changes)
+
+Description: Body-relative dot paths ignored after apply. Ignored configuration is not sent to Azure until its path is removed.
+- resources\_resource\_groups.resources\_resource\_groups: resource-group bridge paths.
+- authorization\_locks.authorization\_locks: internal lock-helper paths.
+- network\_virtual\_networks.virtual\_networks: VNet paths.
+- network\_virtual\_networks.virtual\_networks\_subnets.virtual\_networks\_subnets: paths passed to every owned subnet.
+- network\_virtual\_networks.virtual\_networks\_virtual\_network\_peerings.virtual\_networks\_virtual\_network\_peerings: the pinned VNet module's peering slot, reserved while peering composition remains unwired.  
+The nested VNet field names follow the published module's interface.
+
+Type:
+
+```hcl
+object({
+    resources_resource_groups = optional(object({
+      resources_resource_groups = optional(list(string), [])
+    }), {})
+    authorization_locks = optional(object({
+      authorization_locks = optional(list(string), [])
+    }), {})
+    network_virtual_networks = optional(object({
+      virtual_networks = optional(list(string), [])
+      virtual_networks_subnets = optional(object({
+        virtual_networks_subnets = optional(list(string), [])
+      }), {})
+      virtual_networks_virtual_network_peerings = optional(object({
+        virtual_networks_virtual_network_peerings = optional(list(string), [])
+      }), {})
+    }), {})
+  })
 ```
 
 Default: `{}`
@@ -1062,7 +1188,7 @@ Default: `{}`
 
 ### <a name="input_location"></a> [location](#input\_location)
 
-Description: The Azure region for the module's telemetry deployment. May be omitted when telemetry is disabled.
+Description: The Azure region for telemetry and the fallback location for managed foundation resources. With telemetry disabled, it may be omitted only when every managed resource group and VNet has its own non-empty location, or none is created.
 
 Type: `string`
 
@@ -1196,7 +1322,7 @@ Default: `{}`
 
 Description: Draft literal token values for naming\_conventions, for example workload, environment, region, and suffix.  
 The reserved resource\_key token is the resource's map key and cannot be overridden here.  
-Templates are literal substitutions, not Terraform expressions. No names are rendered in this draft.
+Templates are literal substitutions, not Terraform expressions. Resolution currently renders resource-group, VNet, and subnet names only.
 
 Type: `map(string)`
 
@@ -1208,7 +1334,7 @@ Description: Draft family-specific naming templates. Each attribute selects that
 Precedence is an explicit resource name, then the supplied family template, then the family default.  
 Tokens use {token}; resource\_key comes from the resource map, and other tokens come from naming\_context.  
 Existing resources are never renamed. Defaults are starting points, not guarantees of Azure validity or global uniqueness.  
-Rendering, missing-token checks, collision detection, and family-specific Azure name validation are not implemented yet.
+Resource-group, VNet, and subnet resolution renders names and rejects unresolved tokens for active entries. Other families, collision detection, and complete family-specific Azure name validation remain deferred.
 
 Type:
 
@@ -1295,7 +1421,8 @@ Default: `{}`
 
 Description: Draft NSGs. Common creation, reference, naming, location, resource\_group\_key, and tag semantics apply.  
 security\_rules is an unordered set of network\_security\_rules keys. Rules carry explicit priorities; lower priorities are evaluated first and must be unique per direction within each NSG.  
-Existing NSGs are reference-only. Rule attachment is not implemented yet.
+Existing NSGs are reference-only. Rule attachment is not implemented yet.  
+Rules selected by active managed NSGs resolve subnet CIDRs now, including read-only AzAPI lookups for referenced existing subnets. Those reads require existing subnet scopes and read permission, even while NSG provisioning remains unwired.
 - creation\_enabled defaults true and combines with enabled\_resources.network\_security\_groups for creation.
 - is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
 - resource\_group\_key selects the parent from resource\_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.
@@ -1404,7 +1531,8 @@ Description: Draft reusable AzRI-style traffic rules, keyed by aliases reference
 - Each endpoint selects at most one address source: address\_space selects network\_address\_spaces; network.name selects a virtual\_networks key; subnet.network\_name and subnet.subnet\_name select the parent VNet key and the subnet key.
 - vm\_set.name uses the legacy selector spelling and refers to the application\_security\_groups key for a server group, not a VMSS name or ARM ID. The servers join that group through their NIC IP configuration's application\_security\_group\_keys.
 - protocol defaults to "*". Rule-level port\_names selects destination port aliases; from.port\_names selects source port aliases. Omitted port lists match any port; an endpoint with no address selector matches any address.  
-The catalog validates input relationships only. Rule expansion, selector availability, and Azure provisioning are not wired.
+Subnet selectors used by active managed NSGs resolve address\_prefixes from configured CIDRs for managed subnets and an AzAPI read for existing subnets. Existing reads normalize Azure addressPrefix/addressPrefixes and require read permission and a subnet that already exists at the input-derived scope. Unused rules and disabled NSGs trigger no reads.  
+Active subnet selectors must select an available subnet and its actual parent VNet key. Other selector expansion and NSG/rule provisioning remain unwired.
 
 Type:
 
@@ -1605,7 +1733,7 @@ Default: `{}`
 
 ### <a name="input_resource_groups"></a> [resource\_groups](#input\_resource\_groups)
 
-Description: Draft resource groups, keyed by stable aliases. Not yet provisioned by this module.
+Description: Resource groups, keyed by stable aliases, provisioned through a temporary local AzAPI submodule with explicit subscription parent\_id until the resource-group AVM supports this scope interface.
 - is\_existing\_resource identifies a reference to a resource group not managed by this module; defaults to false.
 - creation\_enabled controls per-entry creation eligibility; defaults to true. The resource\_groups family gate must also permit creation.
 - is\_existing\_resource=false and creation\_enabled=true selects creation when the family gate permits it.
@@ -1640,10 +1768,11 @@ Default: `{}`
 
 ### <a name="input_resource_locks"></a> [resource\_locks](#input\_resource\_locks)
 
-Description: Draft reusable management-lock descriptors selected by resource lock\_key.  
+Description: Reusable management-lock descriptors selected by resource lock\_key.  
 enabled defaults true; false explicitly disables the selected descriptor. kind is CanNotDelete (default) or ReadOnly.  
 An empty lock\_key means no lock. Enabled locks may target only resources managed by this module, including managed resources in existing resource groups.  
-The eventual resource-owning AVM adapter must translate the descriptor to its canonical lock interface; this map creates no standalone locks.  
+VNet locks use the owning AVM interface. Managed resource-group and subnet locks use an internal extension helper because the temporary group bridge and pinned subnet interface do not own locks. Other resource families remain draft-only.  
+Group locks wait for managed VNet and subnet output IDs in that group. Initial creation ordering does not automatically unlock ancestors for later updates or guarantee lock-safe replacement.  
 ReadOnly can prevent normal operations; inherited locks and eventual consistency affect updates and teardown. Locks protect ARM operations, not storage data-plane contents.
 
 Type:
@@ -1653,6 +1782,42 @@ map(object({
     enabled = optional(bool, true)
     kind    = optional(string, "CanNotDelete")
   }))
+```
+
+Default: `{}`
+
+### <a name="input_resource_types"></a> [resource\_types](#input\_resource\_types)
+
+Description: AzAPI type/version overrides: network\_virtual\_networks\_subnets for existing-subnet reads, resources\_resource\_groups.resources\_resource\_groups for the group helper, and authorization\_locks.authorization\_locks for the lock helper. Helper defaults belong to each child. The published VNet module does not expose a resource\_types interface.
+
+Type:
+
+```hcl
+object({
+    network_virtual_networks_subnets = optional(string, "Microsoft.Network/virtualNetworks/subnets@2024-07-01")
+    resources_resource_groups = optional(object({
+      resources_resource_groups = optional(string)
+    }), {})
+    authorization_locks = optional(object({
+      authorization_locks = optional(string)
+    }), {})
+  })
+```
+
+Default: `{}`
+
+### <a name="input_retry"></a> [retry](#input\_retry)
+
+Description: Shared retry options cascaded to foundation modules, created subnets, and existing-subnet reads. error\_message\_regex defaults to 409 Conflict, AnotherOperationInProgress, ReferencedResourceNotProvisioned, and ScopeLocked; interval\_seconds and max\_interval\_seconds retain provider defaults.
+
+Type:
+
+```hcl
+object({
+    error_message_regex  = optional(list(string), ["409 Conflict", "AnotherOperationInProgress", "ReferencedResourceNotProvisioned", "ScopeLocked"])
+    interval_seconds     = optional(number)
+    max_interval_seconds = optional(number)
+  })
 ```
 
 Default: `{}`
@@ -1864,16 +2029,17 @@ Default: `{}`
 
 ### <a name="input_subnets"></a> [subnets](#input\_subnets)
 
-Description: Draft subnets. virtual\_network\_key selects the actual parent from virtual\_networks, not a resource group.
+Description: Subnets composed through their owning VNet AVM. virtual\_network\_key selects the actual parent from virtual\_networks, not a resource group.
 - address\_prefixes contains subnet CIDRs; name overrides the family template.
-- network\_security\_group\_key, route\_table\_key, and nat\_gateway\_key select optional association targets from their respective resource maps.
+- network\_security\_group\_key, route\_table\_key, and nat\_gateway\_key currently select existing association targets from their respective resource maps. Managed targets fail explicitly until their owners are wired.
 - service\_endpoints contains Azure service names; private\_endpoint\_network\_policies selects Disabled, Enabled, NetworkSecurityGroupEnabled, or RouteTableEnabled.
-- delegations maps stable delegation aliases to service\_name and optional ARM delegation actions. Delegations apply only to created subnets.
+- delegations maps stable delegation aliases to service\_name. The draft actions field must currently remain empty because the pinned VNet AVM cannot forward it; non-empty actions fail explicitly for created subnets.
 - Active subnet creation requires an available module-managed VNet. An unmanaged VNet permits existing subnet references and peerings only, never new subnets or property updates.
 - creation\_enabled defaults true and combines with enabled\_resources.subnets for creation.
 - is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
 - virtual\_network\_key selects the actual parent in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.  
-Existing references may omit creation-only fields, including address\_prefixes. They do not import resources or grant property, child-resource, or association ownership.  
+Existing references may omit creation-only fields, including address\_prefixes. When selected by an active NSG rule, their address\_prefixes are read from Azure, not taken from this input; addressPrefix and addressPrefixes are normalized into one collection. Unreferenced existing subnets are not read.  
+Existing references do not import resources or grant property, child-resource, or association ownership.  
 Disabled non-existing entries may omit identity fields and are unavailable to dependants.  
 Switching a managed entry to existing or disabled can plan its destruction; relinquishing management requires a separate state-preserving transition.  
 lock\_key optionally selects resource\_locks; enabled locks require this resource to be managed here.
@@ -1912,11 +2078,28 @@ Default: `{}`
 
 ### <a name="input_tags"></a> [tags](#input\_tags)
 
-Description: Draft module-wide fallback tags for tag-capable workload resources. Not yet applied.
+Description: Module-wide fallback tags applied to managed resource groups and VNets. A resource's supplied map replaces these tags, including an empty map. Existing references are never tagged.
 
 Type: `map(string)`
 
 Default: `null`
+
+### <a name="input_timeouts"></a> [timeouts](#input\_timeouts)
+
+Description: Shared create, read, update, and delete operation timeouts as Go duration strings, cascaded to foundation modules and their created subnets. Existing-subnet lookups use read only. Unspecified fields retain downstream defaults.
+
+Type:
+
+```hcl
+object({
+    create = optional(string)
+    read   = optional(string)
+    update = optional(string)
+    delete = optional(string)
+  })
+```
+
+Default: `{}`
 
 ### <a name="input_virtual_machine_extensions"></a> [virtual\_machine\_extensions](#input\_virtual\_machine\_extensions)
 
@@ -2153,11 +2336,11 @@ Default: `{}`
 
 ### <a name="input_virtual_networks"></a> [virtual\_networks](#input\_virtual\_networks)
 
-Description: Draft virtual networks, keyed by stable aliases. Subnets select these aliases through virtual\_network\_key.
+Description: Virtual networks composed through Azure/avm-res-network-virtualnetwork/azurerm 0.23.0, keyed by stable aliases. Subnets select these aliases through virtual\_network\_key.
 - resource\_group\_key selects the parent from resource\_groups; location falls back to the root location.
 - Select either explicit address\_space CIDRs or ipam\_pool\_prefix\_allocations, not both. dns\_servers contains custom resolver IP addresses.
-- IPAM allocations select existing Microsoft.Network/networkManagers/ipamPools by pool\_resource\_id and a positive integer number\_of\_ip\_addresses. The future ARM adapter serializes that number as a string; Azure allocates the CIDRs. No Network Manager or pool is created.
-- ddos\_protection\_plan\_key selects a created or existing ddos\_protection\_plans entry; ddos\_protection\_plan\_resource\_id is an alternative direct reference. They are mutually exclusive.
+- IPAM allocations select existing Microsoft.Network/networkManagers/ipamPools by pool\_resource\_id and a positive integer number\_of\_ip\_addresses. The adapter serializes that number as a string; Azure allocates the CIDRs. No Network Manager or pool is created.
+- ddos\_protection\_plan\_key currently selects an existing ddos\_protection\_plans entry; ddos\_protection\_plan\_resource\_id is an alternative direct reference. They are mutually exclusive. Managed DDoS plan attachment fails explicitly until its owner is wired.
 - name overrides naming\_conventions; tags replaces root tags when supplied.
 - creation\_enabled defaults true and combines with enabled\_resources.virtual\_networks for creation.
 - is\_existing\_resource defaults false; true requires creation\_enabled=false and identifies an unmanaged reference regardless of the family gate.
@@ -2228,11 +2411,51 @@ Default: `{}`
 
 ## Outputs
 
-No outputs.
+The following outputs are exported:
+
+### <a name="output_resolved_resource_groups"></a> [resolved\_resource\_groups](#output\_resolved\_resource\_groups)
+
+Description: Resource-group resolution by input key. resource\_id comes from the creation module for managed entries, is constructed for existing references, and is null for disabled entries. planned\_* IDs remain input-derived previews; availability is not an Azure existence check.
+
+### <a name="output_resolved_subnets"></a> [resolved\_subnets](#output\_resolved\_subnets)
+
+Description: Subnet resolution by input key. Managed resource\_id values come from the owning VNet AVM; existing IDs are constructed and disabled IDs are null. address\_prefixes uses configured managed CIDRs or normalized Azure results for existing subnets referenced by active NSG rules; otherwise it is null. planned\_* IDs remain previews.
+
+### <a name="output_resolved_subscriptions"></a> [resolved\_subscriptions](#output\_resolved\_subscriptions)
+
+Description: Temporary subscription resolution by alias: normalized subscription\_id and calculated planned\_resource\_id. These are input-derived scopes, not Azure lookups.
+
+### <a name="output_resolved_virtual_networks"></a> [resolved\_virtual\_networks](#output\_resolved\_virtual\_networks)
+
+Description: VNet resolution by input key. parent\_id/resource\_id use managed module outputs where applicable; existing IDs are constructed without lookups. planned\_* IDs remain input-derived previews, independent of deployed outputs.
 
 ## Modules
 
-No modules.
+The following Modules are called:
+
+### <a name="module_resource_group_locks"></a> [resource\_group\_locks](#module\_resource\_group\_locks)
+
+Source: ./modules/resource_lock
+
+Version:
+
+### <a name="module_resource_groups"></a> [resource\_groups](#module\_resource\_groups)
+
+Source: ./modules/resource_group
+
+Version:
+
+### <a name="module_subnet_locks"></a> [subnet\_locks](#module\_subnet\_locks)
+
+Source: ./modules/resource_lock
+
+Version:
+
+### <a name="module_virtual_networks"></a> [virtual\_networks](#module\_virtual\_networks)
+
+Source: Azure/avm-res-network-virtualnetwork/azurerm
+
+Version: 0.23.0
 
 <!-- markdownlint-disable-next-line MD041 -->
 ## Data Collection

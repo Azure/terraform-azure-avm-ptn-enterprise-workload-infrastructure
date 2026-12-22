@@ -51,7 +51,7 @@ Each entry also has creation_enabled (default true); both switches must permit c
 Azure resource catalogs use is_existing_resource=true with creation_enabled=false for unmanaged references, independent of the family gate. VMSS is managed-only; peerings and service children have no unmanaged-reference mode.
 The private_endpoints catalog contains reusable configuration presets; its family gate controls nested endpoints on services. Storage child-family gates combine with the owning storage_accounts gate.
 Existing references require an explicit name and a valid parent key; is_existing_resource=true with creation_enabled=true is invalid.
-Disabling a managed resource in the future implementation can destroy it; this is not a pause-management feature.
+Disabling a managed resource can destroy it; this is not a pause-management feature.
 DESCRIPTION
   nullable    = false
 
@@ -73,11 +73,19 @@ DESCRIPTION
 variable "location" {
   type        = string
   default     = null
-  description = "The Azure region for the module's telemetry deployment. May be omitted when telemetry is disabled."
+  description = "The Azure region for telemetry and the fallback location for managed foundation resources. With telemetry disabled, it may be omitted only when every managed resource group and VNet has its own non-empty location, or none is created."
 
   validation {
     condition     = !var.enable_telemetry || var.location != null
     error_message = "The location must not be null when telemetry is enabled."
+  }
+
+  validation {
+    condition = alltrue(concat(
+      [for value in var.resource_groups : value == null ? true : value.is_existing_resource || !value.creation_enabled || !lookup(var.enabled_resources, "resource_groups", false) ? true : value.location != "" ? trimspace(value.location) != "" : var.location == null ? false : trimspace(var.location) != ""],
+      [for value in var.virtual_networks : value == null ? true : value.is_existing_resource || !value.creation_enabled || !lookup(var.enabled_resources, "virtual_networks", false) ? true : value.location != "" ? trimspace(value.location) != "" : var.location == null ? false : trimspace(var.location) != ""]
+    ))
+    error_message = "Every managed resource group and VNet requires a non-empty entry location or root location."
   }
 }
 
@@ -87,7 +95,7 @@ variable "naming_context" {
   description = <<DESCRIPTION
 Draft literal token values for naming_conventions, for example workload, environment, region, and suffix.
 The reserved resource_key token is the resource's map key and cannot be overridden here.
-Templates are literal substitutions, not Terraform expressions. No names are rendered in this draft.
+Templates are literal substitutions, not Terraform expressions. Resolution currently renders resource-group, VNet, and subnet names only.
 DESCRIPTION
   nullable    = false
 
@@ -129,13 +137,32 @@ Draft family-specific naming templates. Each attribute selects that family's tem
 Precedence is an explicit resource name, then the supplied family template, then the family default.
 Tokens use {token}; resource_key comes from the resource map, and other tokens come from naming_context.
 Existing resources are never renamed. Defaults are starting points, not guarantees of Azure validity or global uniqueness.
-Rendering, missing-token checks, collision detection, and family-specific Azure name validation are not implemented yet.
+Resource-group, VNet, and subnet resolution renders names and rejects unresolved tokens for active entries. Other families, collision detection, and complete family-specific Azure name validation remain deferred.
 DESCRIPTION
   nullable    = false
+
+  validation {
+    condition = alltrue(flatten([
+      for family, catalog in {
+        resource_groups  = var.resource_groups
+        virtual_networks = var.virtual_networks
+        subnets          = var.subnets
+        } : [
+        for key, value in catalog : value == null ? true :
+        value.is_existing_resource || !value.creation_enabled || !lookup(var.enabled_resources, family, false) ? true :
+        can(regex("^[^{}]+$", trimspace(value.name != "" ? value.name : join("", [
+          for part in regexall("\\{[^{}]*\\}|[^{}]+|[{}]", var.naming_conventions[family]) :
+          part == "{resource_key}" ? key :
+          startswith(part, "{") && endswith(part, "}") ? lookup(var.naming_context, substr(part, 1, length(part) - 2), part) : part
+        ]))))
+      ]
+    ]))
+    error_message = "Managed resource-group, VNet, and subnet names must be non-empty and contain no unresolved naming tokens or braces."
+  }
 }
 
 variable "tags" {
   type        = map(string)
   default     = null
-  description = "Draft module-wide fallback tags for tag-capable workload resources. Not yet applied."
+  description = "Module-wide fallback tags applied to managed resource groups and VNets. A resource's supplied map replaces these tags, including an empty map. Existing references are never tagged."
 }

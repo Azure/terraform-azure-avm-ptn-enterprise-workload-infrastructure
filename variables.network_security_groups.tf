@@ -14,6 +14,7 @@ variable "network_security_groups" {
 Draft NSGs. Common creation, reference, naming, location, resource_group_key, and tag semantics apply.
 security_rules is an unordered set of network_security_rules keys. Rules carry explicit priorities; lower priorities are evaluated first and must be unique per direction within each NSG.
 Existing NSGs are reference-only. Rule attachment is not implemented yet.
+Rules selected by active managed NSGs resolve subnet CIDRs now, including read-only AzAPI lookups for referenced existing subnets. Those reads require existing subnet scopes and read permission, even while NSG provisioning remains unwired.
 - creation_enabled defaults true and combines with enabled_resources.network_security_groups for creation.
 - is_existing_resource defaults false; true requires creation_enabled=false and identifies an unmanaged reference regardless of the family gate.
 - resource_group_key selects the parent from resource_groups in both modes. Existing references require an explicit non-empty name; creation may use the family naming template.

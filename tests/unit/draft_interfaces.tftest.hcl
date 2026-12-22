@@ -6,8 +6,11 @@ mock_provider "azapi" {
   }
 }
 
+mock_provider "random" {}
+
 variables {
   enable_telemetry = false
+  location         = "eastus2"
 }
 
 run "accepts_vnet_catalog_without_starter_inputs" {
@@ -32,6 +35,7 @@ run "requires_location_with_telemetry_enabled" {
 
   variables {
     enable_telemetry = true
+    location         = null
   }
 
   expect_failures = [var.location]
